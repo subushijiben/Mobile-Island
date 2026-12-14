@@ -24,7 +24,6 @@
 #include <mmdeviceapi.h>  // WASAPI：抓系统输出算音量（MCI 拿不到 PCM，只能回环）
 #include <audioclient.h>
 #include <gdiplus.h>  // 解码 Home.jpg / Home.png 当专辑封面（GDI+ 比 OleLoadPicturePath 稳）
-#include <wincrypt.h>   // DPAPI：API Key 加密存储
 #include <zlib.h>       // 2026-11-29：课表 Excel 导入（xlsx = zip，解压用 raw inflate）
 #pragma comment(lib, "gdiplus.lib")
 
@@ -71,6 +70,7 @@ const int NOTCH_HEIGHT  = 48;    // 迷你岛高度
 const int SUPER_WIDTH   = 560;
 const int SUPER_HEIGHT  = 28;
 const int SUPER_Y       = 0;
+const int SUPER_CD_SLOT = 210;    // 2026-12-08：并排倒计时的那一格（总宽 = 560 + 这一格）
 
 // 迷你岛改成"悬浮"样式（2026-10-13 我要求）：不再贴着屏幕顶边，而是像大岛/小岛那样浮在下面，
 // 只留 2 个像素的缝 —— 大改动是"四角都圆角"（原来上两角是直角）。
@@ -98,12 +98,6 @@ const int COVER_RAD    = 8;      // 封面圆角半径
 const int PLAYER_LONG  = 180000; // 播放器兜底时长（3 分钟）。正常靠 MM_MCINOTIFY 放完就收，这只是防通知丢失的保险
 const int PLAYER_PAUSE_CLOSE_MS = 5000; // 按下暂停后超过 5 秒还没继续播 → 自动收掉播放器
 
-// ===== 麦克风 / 摄像头占用提示（2026-10-13 我要求）=====
-// 侦测到麦克风或摄像头被占用 → 弹大岛提示："[图标] 麦克风被使用中"。
-// 图标是自绘的（左上角那个位置），岛宽跟着文字自适应，外面再给图标留出位置。
-const int PRIV_ICON_W = 34;      // 图标边长（按大岛高度缩放）
-const int PRIV_PAD_L  = 20;      // 图标距岛左边
-const int PRIV_GAP    = 14;      // 图标与文字之间的间距
 const int LONGPRESS_MS  = 800;   // 长按多久算长按
 const int SWIPE_HOLD_MS = 3000;  // 顶部下滑后停留多久展开常驻岛
 const int SWIPE_DY      = 60;    // 下滑多少像素才算"下滑"
@@ -405,7 +399,25 @@ int       ta = 255;                // 文字总透明度倍率（255=正常）�
 bool      nt = false;              // 当前是不是"迷你岛"（贴顶边的刘海）→ 决定用哪种形状画
 bool      sp = false;
 float     spMix = 0.0f, spMix0 = 0.0f, spMixT = 0.0f;   // 0=迷你岛配色 1=超级岛渐变（过渡用）
+// 2026-12-08 用户：双击倒计时岛 → 倒计时并进超级岛。超级岛按内容自己变长，高度锁 28。
+bool      spCd = false;              // 超级岛里挂着倒计时
+LONGLONG  spCdEnd = 0;               // 并进来的倒计时结束时刻（0=没有）
+int       g_superW = SUPER_WIDTH;    // 超级岛当前宽度（有时间无倒计时=560，带倒计时=更宽）
+// 2026-12-08：倒计时文字的"落点"。
+//   g_cdBlend: 融合版里横向落点的进度，0=岛正中、1=右格 —— 变身途中它连续变化，字就"飘"过去
+//   g_cdFly  : 正在飘（变身中）
+float     g_cdBlend = 1.0f;
+bool      g_cdFly = false;
+// 倒计时文字现在摆在哪儿：0=不画 1=纯倒计时版（整块岛正中） 2=融合版（超级岛右格）
+static int CdLayoutNow()
+{
+    if (g_cdFly)    return 2;   // 变身途中：用融合版，横向落点由 g_cdBlend 带着走
+    if (sp && spCd) return 2;   // 超级岛并着倒计时
+    if (pp && !nt)  return 1;   // 倒计时小岛
+    return 0;
+}
 bool      secJump = false;           // 秒针：false=滚动 true=跳秒（560×28 薄条，HH:MM:SS），和迷你岛互切
+int       g_flipMode = 1;            // 2026-12-08：翻页方式 0=电表式(级联) 1=同步 2=3D折叠 3=瞬切
 bool      ns = true;               // 迷你岛是否启用（托盘二级菜单可开关，存注册表）
 bool      holidayEnabled = true;              // 是否开启"特殊节日提醒"（节日皮肤 + 放学问候），存注册表 HolidaySkin
 int       nv = 255;                // 迷你岛当前的全局不透明度（降到半透明时 ≈115）
@@ -1032,9 +1044,6 @@ int      skyEn = 1;                // 天空背景总开关（注册表 SkyOn，
 int      sunRiseMin = -1, sunSetMin = -1, sunDay = 0;
 // 迷你岛时间"背后"的实际亮度：太亮就把字改成深色（只改字，不动背景）
 
-int       privKind = 0;             // 当前这条提示是哪种：0=不是隐私提示 1=麦克风 2=摄像头 3=两个都在
-int       privWant = 0;             // 挂着待弹的那条（岛正忙时先存着）
-bool      privWait = false;         // 有挂着的没弹出去
 bool      bgmOn = true;             // 是否播放《回家》（GUI 可关）
 int       bgmV  = 15;               // 《回家》音量 0~100，默认 15%
 bool      bgmPlay = false;          // 当前是否在播（MCI 已打开）
@@ -1156,6 +1165,7 @@ void UpdateSchedTabs();
 void ShowTimetableWnd();
 static bool gTabsWant = false;
 void ShowPlayerIsland();                   // 让大岛以"音乐播放器"样式出现并定格
+static void ExitSuperForm();               // 2026-12-08：离开超级岛时清 sp（定义在 ToggleSuperForm 旁边）
 void PlayerTick();                         // 播放器的低频心跳（只负责那行提示淡出）
 void ClosePlayer();                        // 停音乐 + 收回播放器岛
 bool PlayerButtonHit(POINT ptScreen);      // 命中播放/暂停键 → 切一下
@@ -1186,6 +1196,7 @@ void ApplyExamMode(bool on);
 static void SaveExamCfg();
 static void LoadExamCfg();
 static void SaveSchedCfg();       // 下课后自动弹课表（V1.3）
+static bool g_trayMenuShowing = false;   // 托盘菜单正在弹（决定点完要不要重开，见 ShowTrayMenu）
 void ShowTrayMenu(HWND hWnd);
 void AlarmLabel(AlarmType t, wchar_t* out);
 void FitBigWidth(const wchar_t* label, const wchar_t* big, const wchar_t* extra, int extraPx = 0);
@@ -1201,6 +1212,9 @@ void HideMiniIsland();
 static void SideHide(int kind);   // HideMiniIsland 里收副岛用（定义在 SideShow 那段）
 static void SideMergeCancel();    // 副岛并回迷你岛途中被别的岛打断
 static void SideShowTimeIfNeeded();   // 2026-11-29：倒计时弹出时保证副岛在（定义在 SideShow 之后）
+static void SideShow(int kind, const wchar_t* msg);   // 同上，兜底补挂要用
+static bool SideSwallowed();          // 2026-12-05：大岛是否正在吞副岛（定义在 SideHide 之后）
+static int  SideTimeSlot();           // 当前时间副岛占的槽位，-1=没有
 void MiniHoldTick();
 void ShowNotch();
 void HideNotch();
@@ -1244,6 +1258,11 @@ float springCurve(float t, float a, float b)
 float springW(float t) { return springCurve(t, 10.0f, 10.0f); }  // 宽度：过冲约 8%（原14%）
 float springH(float t) { return springCurve(t,  9.0f, 11.0f); }  // 高度：过冲约 10%（原16%）
 float springY(float t) { return springCurve(t,  7.0f,  9.0f); }  // 竖向位移：过冲约 14%（原28%）
+
+// 2026-12-05：形态动画的**几何进度**，0→1（进）/ 1→0（出）。
+// 以前文字/字号自己另算一条 easeOutCubic(I)，跟弹簧不同步 → 字先到、壳后到，看着"颤"。
+// 现在字号、透明度、位置全挂这一个值：壳怎么走字就怎么走，天然对齐。
+float g_geoP = 1.0f;
 
 // 扫描整段曲线取最大范围：过冲时不被裁
 void ComputeCanvasSize()
@@ -1889,8 +1908,7 @@ bool CoverBlit(BYTE* p, int stride, int W, int H, int x0, int y0, int s, int mul
     return true;
 }
 
-// ===== 隐私提示用的小图标（全自绘，和岛一样逐像素混合）=====
-// 全部按"设计尺寸 34×34"来写，实际乘 s/34 —— 这样弹出动画里图标会跟着岛一起长大。
+// 逐像素填充小工具（圆角块 / 椭圆弧 / 矩形），全部按"设计尺寸 34×34"写，实际乘 s/34
 static void FillBoxPx(BYTE* p, int stride, int W, int H, int x0, int y0, int x1, int y1, COLORREF c, int a)
 {
     if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
@@ -2103,37 +2121,13 @@ static void DrawSquircleRingDC(HDC dc, RECT rc, double r, double n, COLORREF bg,
     SelectObject(sMem, old);
 }
 
-// 麦克风：竖着的话筒头 + 下半圈托架 + 立柱 + 底座
-static void DrawMicIcon(BYTE* p, int stride, int W, int H, int x0, int y0, int s, COLORREF c, int a)
-{
-    double u = (double)s / 34.0;
-    if (u <= 0.0) return;
-    auto MX = [&](double v) { return x0 + v * u; };
-    auto MY = [&](double v) { return y0 + v * u; };
-    FillRoundBoxPx(p, stride, W, H, MX(12.5), MY(3),   MX(21.5), MY(21),  4.5*u, -1.0, c, a);   // 话筒头
-    FillArcPx(p, stride, W, H, MX(17), MY(20.5), 10.4*u, 8.1*u, 1, c, a);                       // 托架
-    FillBoxPx(p, stride, W, H, (int)MX(15.9), (int)MY(30.0), (int)MX(18.1), (int)MY(31.8), c, a);  // 立柱
-    FillBoxPx(p, stride, W, H, (int)MX(11.5), (int)MY(31.6), (int)MX(22.5), (int)MY(33.6), c, a);  // 底座
-}
-
-// 摄像头：顶部取景凸起 + 机身描边 + 镜头环
-static void DrawCamIcon(BYTE* p, int stride, int W, int H, int x0, int y0, int s, COLORREF c, int a)
-{
-    double u = (double)s / 34.0;
-    if (u <= 0.0) return;
-    auto CX = [&](double v) { return x0 + v * u; };
-    auto CY = [&](double v) { return y0 + v * u; };
-    FillRoundBoxPx(p, stride, W, H, CX(9.5), CY(4),  CX(22.5), CY(12),  2.2*u, -1.0, c, a);     // 取景凸起
-    FillRoundBoxPx(p, stride, W, H, CX(2),   CY(10), CX(32),   CY(29),  4.2*u, 2.2*u, c, a);    // 机身描边
-    FillArcPx(p, stride, W, H, CX(17), CY(19.5), 6.6*u, 4.3*u, 0, c, a);                        // 镜头环
-}
-
 // 弹出（大岛/小岛共用）：从最小尺寸长到目标尺寸，果冻过冲
 void PopTick(int tw, int th, int maxStep, int* step)
 {
     float t = (float)(*step) / maxStep;
     if (t > 1.0f) t = 1.0f;
     I = t;
+    g_geoP = springH(t);
     islandW = (int)(ISLAND_MIN_WIDTH  + (tw - ISLAND_MIN_WIDTH ) * springW(t));
     islandH = (int)(ISLAND_MIN_HEIGHT + (th - ISLAND_MIN_HEIGHT) * springH(t));
     islandY = (int)(ISLAND_FINAL_Y * springY(t));
@@ -2144,7 +2138,6 @@ void PopTick(int tw, int th, int maxStep, int* step)
 // 让常驻小岛出现（大岛正在显示时不动 —— 大岛优先，等它走完自动变身）
 void ShowMiniIsland()
 {
-    { FILE* f=fopen("D:/aab/cdlog.txt","a"); if(f){fprintf(f,"SHOWMINI mode=%d cd=%d\n",islandMode,(int)g_cdManual);fclose(f);} }
 #ifdef B3_LOG
     { FILE* f = fopen("D:/aab/b3.log", "a"); if (f) { fprintf(f, "ShowMini in mode=%d cd=%d\n", islandMode, g_cdManual?1:0); fclose(f); } }
 #endif
@@ -2877,9 +2870,9 @@ static void SkyBuild(SkyState& s, int ox, int oy, int w, int h, double alt, doub
             chanG = (int)(chanG + (bigW[1] - chanG) * gl * 0.55);
             B = (int)(B + (bigW[2] - B) * gl * 0.55);
             // 阴/雾：往"同亮度的灰"靠；雾再额外往雾灰提亮（雾其实是发白的，越靠地面越厚）
+            double lum = 0.299*R + 0.587*chanG + 0.114*B;
             if (gray > 0.001)
             {
-                double lum = 0.299*R + 0.587*chanG + 0.114*B;
                 R = (int)(R + (lum - R) * gray);
                 chanG = (int)(chanG + (lum - chanG) * gray);
                 B = (int)(B + (lum - B) * gray);
@@ -2887,9 +2880,13 @@ static void SkyBuild(SkyState& s, int ox, int oy, int w, int h, double alt, doub
             if (fog > 0.001)
             {
                 double f = fog * (0.35 + 0.65 * k);
-                R = (int)(R + (168 - R) * f);
-                chanG = (int)(chanG + (172 - chanG) * f);
-                B = (int)(B + (180 - B) * f);
+                // 2026-12-05：雾的"白"要跟着天色走。原来固定往 168/172/180 的乳白提，
+                // 夜里也照提 → 整个夜空被刷成白天，白星点浮在奶白上等于隐形（用户："雾天一颗星都没有"）。
+                // 现在按当前行亮度缩放：夜里雾是深灰，天亮才发白。
+                double fb = lum / 120.0; if (fb > 1.0) fb = 1.0; if (fb < 0.22) fb = 0.22;
+                R     = (int)(R     + (168 * fb - R    ) * f);
+                chanG = (int)(chanG + (172 * fb - chanG) * f);
+                B     = (int)(B     + (180 * fb - B    ) * f);
             }
             oR[i] = R; oG[i] = chanG; oB[i] = B;
         }
@@ -3014,7 +3011,16 @@ static void SkyBuild(SkyState& s, int ox, int oy, int w, int h, double alt, doub
                    : (wxKind == 3) ? 0.10 : (wxKind == 4) ? 0.20 : (wxKind == 5) ? 0.35 : 1.0;
     wxClear = 1.0 - (1.0 - wxClear) * wxk;      // 天气在散，星星就跟着一点点露出来
     s.starA = (int)(dark * 255.0 * wxClear);
-    if (wxKind == 3 || wxKind == 4) s.starA = 0;      // 雾和雨看不见星星，一颗都不留
+    // 2026-12-05：雾/雨不再"一颗不留"。原来的 wxClear 对雾只有 0.10、对雨 0.20，
+    // 再乘个 25%/50% 就只剩 6/255，等于白改 —— 这里直接按满亮的比例给：
+    // 雾里透出 1/4、雨幕后面留一半，天色越黑越明显（白天 dark=0，照样没有）。
+    // wxk 是天气生效度，过渡时从"晴空满亮"平滑降到目标值，不会跳。
+    if (wxKind == 3 || wxKind == 4)
+    {
+        double keep = (wxKind == 3) ? 0.25 : 0.50;
+        double vis  = 1.0 - (1.0 - keep) * wxk;
+        s.starA = (int)(dark * 255.0 * vis);
+    }
     // 星星**颗数**按岛面积定，但迷你岛也要有个下限 —— 150×48 算出来只有 5 颗，
     // 再被迷你岛那 45% 的整体透明度一压，基本等于没画。
     int base = (w * h) / 1100;
@@ -3782,13 +3788,25 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
         // ⚠️ 原来这里靠 `sf1 > 0.5f` 判断目标是不是迷你岛 —— 2026-10-16 迷你岛改成悬浮之后
         //     `sf` 恒为 0，这个判据永远不成立 → 字号先按小岛缩到 56，到迷你岛再硬跳回等效高度
         //     （我报的"缩过头再毫无征兆地弹回来"）。改成看变身目标 `gJ`，跟形状因子彻底解耦。
-        int toH = ISLAND_HEIGHT;
-        if (gJ == 12)      toH = NotchFontRef();
-        else if (gJ == 7)  toH = MINI_HEIGHT;
-        refH = (int)(ISLAND_HEIGHT + (toH - ISLAND_HEIGHT) * vv);
+        // 2026-12-05：起点不再硬编码 ISLAND_HEIGHT —— 迷你岛→大岛时那样会从大岛字号起步、
+        //   头一帧字就撑破 48 高的壳。按起始高度 an 反推最接近的那一档。
+        int rfS = ISLAND_HEIGHT;
+        {
+            int dN = an - NOTCH_HEIGHT, dM = an - MINI_HEIGHT, dB = an - ISLAND_HEIGHT;
+            if (dN < 0) dN = -dN;
+            if (dM < 0) dM = -dM;
+            if (dB < 0) dB = -dB;
+            if (dN < dM && dN < dB) rfS = NotchFontRef();
+            else if (dM < dB)       rfS = MINI_HEIGHT;
+        }
+        int rfT = ISLAND_HEIGHT;
+        if (gJ == 12)      rfT = NotchFontRef();
+        else if (gJ == 7)  rfT = MINI_HEIGHT;
+        // 进度跟几何共用 g_geoP（弹簧）：壳在哪字就在哪，不再各跑一条时间轴。
+        refH = (int)(rfS + (rfT - rfS) * g_geoP);
     }
     float fontScale;
-    if (islandMode == MODE_BIG_IN || islandMode == MODE_BIG_OUT || islandMode == MODE_MINI_IN || islandMode == MODE_MINI_OUT) fontScale = easeOutCubic(I);
+    if (islandMode == MODE_BIG_IN || islandMode == MODE_BIG_OUT || islandMode == MODE_MINI_IN || islandMode == MODE_MINI_OUT) fontScale = g_geoP;
     else                                      fontScale = 1.0f;
     int fsLarge=(int)(12 + ((int)(refH*0.62) - 12) * fontScale);
     int fsSmall=(int)(8  + ((int)(refH*0.20) - 8 ) * fontScale);
@@ -3800,8 +3818,8 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
 
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t timeStr[32];
-    if (sp) swprintf_s(timeStr, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
-    else    swprintf_s(timeStr, L"%02d:%02d", st.wHour, st.wMinute);
+    if (sp || g_cdFly) swprintf_s(timeStr, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+    else               swprintf_s(timeStr, L"%02d:%02d", st.wHour, st.wMinute);
     {   // 节日彩蛋：时间后面缀个小记号（中秋 ● ／ 国庆 ★），文字本身仍然是时间
         const wchar_t* mk = HolidayMark();
         if (mk[0]) wcscat_s(timeStr, mk);
@@ -3883,6 +3901,116 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
     };
     // 单组翻页整趟：旧串向上滚出（影+字），新串从下向上滚入（影+字）。
     // t: 0=旧字在位 1=新字到位；r = 该组最终显示矩形（窗 = 字面 ±4）。
+    // 2026-12-10：模糊翻页的底层——字先渲进遮罩，再"缩放 + 纵向位移 + 盒子模糊"贴回去。
+    // sc = 缩放（1=原大）；dy = 纵向位移（像素，负=往上）；blur = 模糊半径（px）。
+    // ⚠️ 采样必须用"浮点中心 + 双线性"：早先按整数框取整，框宽每帧变 1 像素、左边缘就跳 1 像素，
+    //    表现为数字**左右抖**（用户报的）。现在横向锚点固定为字面中心，字的左右边缘不参与取整。
+    auto stampBlur=[&](RECT rc,const wchar_t* ch,HFONT f,COLORREF col,int fmt,int alpha,
+                       float sc,float dy,float blur){
+        if (alpha <= 0 || sc <= 0.02f) return;
+        SelectObject(Y,f);
+        SIZE ts={0,0};
+        GetTextExtentPoint32W(Y,ch,(int)wcslen(ch),&ts);
+        int x0=rc.left, y0=rc.top;
+        if (fmt & DT_CENTER)  x0 = rc.left + ((rc.right-rc.left)-ts.cx)/2;
+        if (fmt & DT_VCENTER) y0 = rc.top  + ((rc.bottom-rc.top)-ts.cy)/2;
+        int bw=ts.cx, bh=ts.cy;
+        if (bw <= 0 || bh <= 0) return;
+        if (bw > 96) bw = 96;
+        if (bh > 96) bh = 96;
+        int mx0=x0, my0=y0, mx1=x0+bw, my1=y0+bh;
+        if (mx0<0) mx0=0; if (my0<0) my0=0;
+        if (mx1>width) mx1=width; if (my1>height) my1=height;
+        if (mx1<=mx0 || my1<=my0) return;
+        for (int yy=my0; yy<my1; yy++) memset(aa+(size_t)yy*stride*4,0,(size_t)width*4);
+        DrawText(Y,ch,-1,&rc,fmt);
+        GdiFlush();
+        static BYTE mb0[96*96], mb1[96*96];
+        for (int yy=0; yy<bh; yy++)
+            for (int xx=0; xx<bw; xx++)
+            {
+                int ax=x0+xx, ay=y0+yy;
+                BYTE v = 0;
+                if (ax>=0 && ay>=0 && ax<width && ay<height) v = aa[(size_t)ay*stride*4 + ax*4 + 2];
+                mb0[yy*96+xx] = v;
+            }
+        // 盒子模糊：横一遍、竖一遍（可分离，比 2D 卷积快一个数量级）
+        int rb = (int)(blur + 0.5f);
+        if (rb > 5) rb = 5;
+        if (rb > 0)
+        {
+            for (int yy=0; yy<bh; yy++)
+                for (int xx=0; xx<bw; xx++)
+                {
+                    int sum=0;
+                    for (int k=-rb; k<=rb; k++)
+                    {
+                        int px=xx+k; if (px<0) px=0; if (px>=bw) px=bw-1;
+                        sum += mb0[yy*96+px];
+                    }
+                    mb1[yy*96+xx] = (BYTE)(sum/(2*rb+1));
+                }
+            for (int yy=0; yy<bh; yy++)
+                for (int xx=0; xx<bw; xx++)
+                {
+                    int sum=0;
+                    for (int k=-rb; k<=rb; k++)
+                    {
+                        int py=yy+k; if (py<0) py=0; if (py>=bh) py=bh-1;
+                        sum += mb1[py*96+xx];
+                    }
+                    mb0[yy*96+xx] = (BYTE)(sum/(2*rb+1));
+                }
+        }
+        // 浮点中心 → 双线性采样
+        float cx = (float)x0 + bw * 0.5f;
+        float cy = (float)y0 + bh * 0.5f + dy;
+        float hw = bw * sc * 0.5f, hh = bh * sc * 0.5f;
+        int px0 = (int)floorf(cx - hw) - 1, px1 = (int)ceilf(cx + hw) + 1;
+        int py0 = (int)floorf(cy - hh) - 1, py1 = (int)ceilf(cy + hh) + 1;
+        if (px0 < 0) px0 = 0; if (px1 > width) px1 = width;
+        if (py0 < oy) py0 = oy;
+        if (py1 > oy + h) py1 = oy + h;      // 只画在岛内：飞出去那截自然被裁掉
+        if (gClipRight > 0 && px1 > gClipRight) px1 = gClipRight;
+        if (px1 <= px0 || py1 <= py0) return;
+        int sr=GetRValue(col), sg=GetGValue(col), sb=GetBValue(col);
+        for (int py=py0; py<py1; py++)
+        {
+            float syf = (py + 0.5f - cy) / sc + bh * 0.5f - 0.5f;
+            int sy0i = (int)floorf(syf); float fyy = syf - sy0i;
+            int sy1i = sy0i + 1;
+            if (sy0i < 0) { sy0i = 0; fyy = 0.0f; }
+            if (sy0i >= bh) sy0i = bh-1;
+            if (sy1i < 0) sy1i = 0; if (sy1i >= bh) sy1i = bh-1;
+            BYTE* dp = p + (size_t)py*stride*4;
+            for (int px=px0; px<px1; px++)
+            {
+                float sxf = (px + 0.5f - cx) / sc + bw * 0.5f - 0.5f;
+                int sx0i = (int)floorf(sxf); float fxx = sxf - sx0i;
+                int sx1i = sx0i + 1;
+                if (sx0i < 0) { sx0i = 0; fxx = 0.0f; }
+                if (sx0i >= bw) sx0i = bw-1;
+                if (sx1i < 0) sx1i = 0; if (sx1i >= bw) sx1i = bw-1;
+                float v00 = mb0[(size_t)sy0i*96+sx0i], v10 = mb0[(size_t)sy0i*96+sx1i];
+                float v01 = mb0[(size_t)sy1i*96+sx0i], v11 = mb0[(size_t)sy1i*96+sx1i];
+                float v = (v00*(1-fxx) + v10*fxx) * (1-fyy) + (v01*(1-fxx) + v11*fxx) * fyy;
+                int sa = (int)(v + 0.5f);
+                if (sa <= 0) continue;
+                sa = sa*alpha/255;
+                if (sa <= 0) continue;
+                int inv=255-sa, dA=dp[px*4+3];
+                dp[px*4+2]=(BYTE)((sr*sa + dp[px*4+2]*inv)/255);
+                dp[px*4+1]=(BYTE)((sg*sa + dp[px*4+1]*inv)/255);
+                dp[px*4+0]=(BYTE)((sb*sa + dp[px*4+0]*inv)/255);
+                dp[px*4+3]=(BYTE)(sa + dA*inv/255);
+            }
+        }
+    };
+
+    // 纵向滚动翻页（电表式 / 同步滚动共用）—— 2026-12-10 按用户要求改成"两段式 + 模糊"：
+    //   ① 旧字整颗往上飞：越来越模糊、越来越小，飞到只剩 1/5 还在岛内（其余被上边缘裁掉）；
+    //   ② 旧字飞干净之后，新字再从岛的最底下飞上来：由小变大、由模糊变实。
+    // 两段不重叠（用户明确要"完全飞走之后"才进下一个）——所以中间有一小段位置是空的，这是要的效果。
     auto stampFlip=[&](RECT r,const wchar_t* oldS,const wchar_t* newS,HFONT f,
                        COLORREF shCol,COLORREF col,int fmt,int alpha,float t){
         if (alpha <= 0) return;
@@ -3892,26 +4020,92 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
         int x0=r.left, y0=r.top;
         if (fmt & DT_CENTER)  x0 = r.left + ((r.right-r.left) - ts.cx)/2;
         if (fmt & DT_VCENTER) y0 = r.top  + ((r.bottom-r.top) - ts.cy)/2;
+        float gh  = (float)ts.cy;
+        float gcy = (float)y0 + gh * 0.5f;
+        const float SCE = 0.50f;                                  // 飞出去时的最终缩放
+        // 旧字终点：缩小后只剩 1/5 在岛内
+        float dyOut = ((float)oy - gcy) - 0.30f * gh * SCE;
+        // 新字起点：缩小后正好整颗在岛底下面
+        float dyIn  = ((float)(oy + h) - gcy) + 0.25f * gh * SCE;   // 起手就露出 1/4，不然半个行程都在岛外看不见
+        const float P_OUT = 0.45f;   // 旧字飞走占前 45%（总长 240ms → 这段约 108ms）
+        const float P_IN0 = 0.45f;   // 新字从 45% 开始上来（严格接在旧字之后；240ms 下那个“空”只有二十几毫秒，看不出来）（跟末尾微重叠，免得那一格空上好几帧）
+        RECT cs = r; cs.left += 2; cs.top += 2; cs.right += 2; cs.bottom += 2;
+        if (t < P_OUT)
+        {
+            float u  = t / P_OUT;
+            float sc = 1.0f - (1.0f - SCE) * u;
+            float dy = dyOut * u;
+            float bl = 3.0f * u;
+            int   al = (int)(alpha * (1.0f - 0.90f * u));
+            if (oldS && oldS[0] && al > 0)
+            {
+                stampBlur(cs, oldS, f, shCol, fmt, al * 140 / 255, sc, dy, bl + 0.7f);
+                stampBlur(r,  oldS, f, col,   fmt, al,            sc, dy, bl);
+            }
+        }
+        if (t >= P_IN0)
+        {
+            float u  = (t - P_IN0) / (1.0f - P_IN0);
+            float sc = SCE + (1.0f - SCE) * u;
+            float dy = dyIn * (1.0f - u);
+            float bl = 3.0f * (1.0f - u);
+            int   al = alpha;      // 不淡入：它是从岛底被边界切进来的，淡入反而像"凭空出现"
+            if (al > 0)
+            {
+                stampBlur(cs, newS, f, shCol, fmt, al * 140 / 255, sc, dy, bl + 0.7f);
+                stampBlur(r,  newS, f, col,   fmt, al,            sc, dy, bl);
+            }
+        }
+    };
+
+    auto stampFold=[&](RECT rc,const wchar_t* ch,HFONT f,COLORREF col,int fmt,int alpha,
+                       bool topHalf,float s){
+        if (alpha<=0 || s<=0.0f) return;
+        SelectObject(Y,f);
+        SIZE ts={0,0};
+        GetTextExtentPoint32W(Y,ch,(int)wcslen(ch),&ts);
+        int x0=rc.left, y0=rc.top;
+        if (fmt & DT_CENTER)  x0 = rc.left + ((rc.right-rc.left)-ts.cx)/2;
+        if (fmt & DT_VCENTER) y0 = rc.top  + ((rc.bottom-rc.top)-ts.cy)/2;
         int x1=x0+ts.cx, y1=y0+ts.cy;
-        x0-=4; y0-=4; x1+=4; y1+=4;
         if(x0<0)x0=0; if(y0<0)y0=0;
         if(x1>width)x1=width; if(y1>height)y1=height;
+        if(gClipRight > 0 && x1 > gClipRight) x1 = gClipRight;
         if(x1<=x0||y1<=y0) return;
-        float e = t; if (e < 0) e = 0; if (e > 1) e = 1;
-        e = 1.0f - (1.0f - e) * (1.0f - e);          // easeOutQuad：起步快、到位稳
-        int hh = y1 - y0;
-        int off = (int)(hh * e + 0.5f);
-        RECT ro = { r.left, r.top - off, r.right, r.bottom - off };
-        RECT rn = { r.left, r.top + (hh - off), r.right, r.bottom + (hh - off) };
-        RECT ros = ro; ros.left += 2; ros.top += 2; ros.right += 2; ros.bottom += 2;
-        RECT rns = rn; rns.left += 2; rns.top += 2; rns.right += 2; rns.bottom += 2;
-        if (oldS && oldS[0])
+        for(int yy=y0;yy<y1;yy++) memset(aa+(size_t)yy*stride*4,0,(size_t)width*4);
+        DrawText(Y,ch,-1,&rc,fmt);
+        GdiFlush();
+        int mid=(y0+y1)/2;
+        int sy0 = topHalf ? y0 : mid;
+        int sy1 = topHalf ? mid : y1;
+        int sh  = sy1 - sy0;
+        if (sh < 1) return;
+        int dh = (int)(sh * s + 0.5f);
+        if (dh < 1) return;
+        int dy0 = topHalf ? (mid - dh) : mid;
+        int sr=GetRValue(col), sg=GetGValue(col), sb=GetBValue(col);
+        for (int dy = 0; dy < dh; dy++)
         {
-            stampFlipPass(ros, oldS, f, shCol, fmt, alpha, x0, y0, x1, y1);
-            stampFlipPass(ro,  oldS, f, col,   fmt, alpha, x0, y0, x1, y1);
+            int y = dy0 + dy;
+            if (y < 0 || y >= height) continue;
+            int syy = sy0 + (int)(dy / s);
+            if (syy < sy0) syy = sy0;
+            if (syy >= sy1) syy = sy1 - 1;
+            const BYTE* mp = aa + (size_t)syy*stride*4;
+            BYTE* dp = p + (size_t)y*stride*4;
+            for (int x = x0; x < x1; x++)
+            {
+                int sa = mp[x*4+2];
+                if (sa <= 0) continue;
+                sa = sa*alpha/255;
+                if (sa <= 0) continue;
+                int inv = 255-sa, dA = dp[x*4+3];
+                dp[x*4+2] = (BYTE)((sr*sa + dp[x*4+2]*inv)/255);
+                dp[x*4+1] = (BYTE)((sg*sa + dp[x*4+1]*inv)/255);
+                dp[x*4+0] = (BYTE)((sb*sa + dp[x*4+0]*inv)/255);
+                dp[x*4+3] = (BYTE)(sa + dA*inv/255);
+            }
         }
-        stampFlipPass(rns, newS, f, shCol, fmt, alpha, x0, y0, x1, y1);
-        stampFlipPass(rn,  newS, f, col,   fmt, alpha, x0, y0, x1, y1);
     };
 
     // 时间逐位电表翻页（2026-11-23 用户提出，11-24 定稿）：字符串拆成单个字符位，
@@ -3925,6 +4119,8 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
         *anyFlip = 0;
         if (alpha <= 0) return;
         if (secJump) dur = 1;   // 2026-12-05 用户：跳秒开关全局生效（大岛/迷你岛/倒计时/超级岛一起跳）
+        if (g_flipMode == 3) dur = 1;   // 2026-12-08 新增"瞬切"：不做动画，直接换字
+        if (g_flipMode <= 1 && !secJump && dur < 240) dur = 240;   // 两段式（飞走+飞入）要留够时间，否则两段挤在一起看不清（跳秒仍优先）
         int n = (int)wcslen(str);
         if (n > maxN) n = maxN;
         if (n != *stN)
@@ -3932,21 +4128,26 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
             for (int i = 0; i < maxN; i++) { stCur[i] = 0; stOld[i] = 0; stT0[i] = 0; }
             *stN = n;
         }
+        LONGLONG nowT = NowMs();          // 2026-12-08：全场共用同一个起点 —— 分和秒同一刻一起翻
         bool ch[16] = { false };
         for (int i = 0; i < n; i++)
         {
             if (str[i] != stCur[i])
             {
-                if (stCur[i] && !stT0[i]) { stOld[i] = stCur[i]; stT0[i] = NowMs(); }
+                if (stCur[i] && !stT0[i]) { stOld[i] = stCur[i]; stT0[i] = nowT; }
                 stCur[i] = str[i];
                 ch[i] = true;
             }
         }
-        // 2026-12-05：级联翻页 —— 右边的位先走，左边等它走到 1/4 再起步
-        for (int i = n - 1; i >= 0; i--)
+        // 2026-12-08 用户：翻页方式做成四选一（电表式/同步/3D折叠/瞬切）。
+        // 只有"电表式"才级联；其余方式所有变化的位共用同一个起点，一起动。
+        if (g_flipMode == 0)
         {
-            if (!ch[i] || !stOld[i]) continue;
-            if (i + 1 < n && ch[i + 1]) stT0[i] = stT0[i + 1] + dur / 4;
+            for (int i = n - 1; i >= 0; i--)
+            {
+                if (!ch[i] || !stOld[i]) continue;
+                if (i + 1 < n && ch[i + 1]) stT0[i] = stT0[i + 1] + dur / 4;
+            }
         }
         // 布局：逐位量宽（Segoe UI 数字近似等宽），总宽居中
         SelectObject(Y, f);
@@ -3960,6 +4161,9 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
             GetTextExtentPoint32W(Y, one, 1, &t1);
             cw[i] = t1.cx; tot += t1.cx;
         }
+        SIZE dsz={0,0};
+        GetTextExtentPoint32W(Y, L"0", 1, &dsz);
+        int ghDig = dsz.cy > 0 ? dsz.cy : (int)(fsLarge * 0.9f);   // 一位数字的字高（模糊翻页算位移用）
         int xs = r.left;
         if (fmt & DT_CENTER) xs = r.left + ((r.right - r.left) - tot) / 2;
         int fL = (fmt & ~DT_CENTER) | DT_LEFT;    // 位用预定位矩形，水平不再居中
@@ -3980,7 +4184,26 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
             {
                 wchar_t oldOne[2] = { stOld[i], 0 };
                 wchar_t newOne[2] = { str[i], 0 };
-                stampFlip(cr, oldOne, newOne, f, shCol, col, fL, alpha, tt);
+                if (g_flipMode == 2)
+                {
+                    // 3D 折叠：前半段旧字上半页往下折（压扁），后半段新字下半页从中间展开
+                    if (tt < 0.5f)
+                    {
+                        stampFold(cr, oldOne, f, col, fL, alpha, true,  1.0f - tt * 2.0f);
+                        stampFold(cr, oldOne, f, col, fL, alpha, false, 1.0f);
+                    }
+                    else
+                    {
+                        // 后半段：新字整颗先铺好，旧字下半页从中间压扁"折走"，露出新字。
+                        // 原来是把新下半从 0 撑开、旧下半跟着淡出 —— 中间有几十毫秒**下半格是空的**，
+                        // 看着像字被切掉一半（连拍抓到了）。改成"先铺后揭"，永远不会空。
+                        float k = (tt - 0.5f) * 2.0f;
+                        stampFold(cr, newOne, f, col, fL, alpha, false, 1.0f);
+                        stampFold(cr, newOne, f, col, fL, alpha, true,  1.0f);
+                        stampFold(cr, oldOne, f, col, fL, alpha, false, 1.0f - k);
+                    }
+                }
+                else stampFlip(cr, oldOne, newOne, f, shCol, col, fL, alpha, tt);
             }
             else
             {
@@ -4212,39 +4435,7 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
         }
     }
 
-    // ===== 隐私提示：左边一个自绘图标（麦克风/摄像头），右边写字 =====
-    // 我要的版式就是"左图标 + 右文字"；图标和文字一起随岛长大、跟着 ta 一起淡入淡出。
-    if (hh && privKind && !ply)
-    {
-        int pa = (int)(255.0f * std::max(0.0f, 1.0f - vv * 2.0f) * (ta / 255.0f));
-        if (pa <= 0) return;
-        float k = (float)islandH / (float)ISLAND_HEIGHT;      // 弹出/收回时按岛高整体缩放
-        if (k > 1.15f) k = 1.15f;
-        if (k < 0.05f) k = 0.05f;
-        int nIcon = (privKind == 3) ? 2 : 1;
-        int isz  = (int)(PRIV_ICON_W * k); if (isz < 5) isz = 5;
-        int padL = (int)(PRIV_PAD_L * k);
-        int gap  = (int)(PRIV_GAP * k);
-        int igap = (int)(10 * k);
-        int ix = ox + padL;
-        int iy = oy + (h - isz) / 2;
-        for (int kk = 0; kk < nIcon; kk++)
-        {
-            // kind==1 只麦克风、==2 只摄像头、==3 两个并排（先麦克风后摄像头）
-            int one = (privKind == 3) ? (kk == 0 ? 1 : 2) : privKind;
-            if (one == 1) DrawMicIcon(p, stride, width, height, ix, iy, isz, textColor, pa);
-            else          DrawCamIcon(p, stride, width, height, ix, iy, isz, textColor, pa);
-            ix += isz + igap;
-        }
-        ix += gap - igap;
-        HFONT fP = GetCachedFont(std::max(12, (int)(46 * k)), true);
-        RECT tr = { ix, oy, ox + w - 18, oy + h };
-        if (tr.right < tr.left + 20) tr.right = tr.left + 20;
-        RECT sh = tr; sh.top += 2; sh.left += 2;
-        stamp(sh, gg, fP, shadowColor, DT_LEFT|DT_VCENTER|DT_SINGLELINE, pa);
-        stamp(tr, gg, fP, textColor,   DT_LEFT|DT_VCENTER|DT_SINGLELINE, pa);
-        return;
-    }
+    // 弹出/收回：文字跟着 ta 一起淡入淡出（隐私图标那套 2026-12-08 已整体删除）
 
     // 两端都是时间时只挪位置换字号，不能淡出淡入（会看着闪）→ 全程不透明、排版随 vv 插值
     bool tBig  = !hh;
@@ -4268,10 +4459,60 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
         // 电表式翻页（2026-11-23 用户）：分钟跳变那一拍，变化的组才滚
         // （HH/MM 各自独立，59→00 两段一起翻；260ms）。大岛/迷你岛共用分支和状态 —— 都是 HH:MM。
         int anyFlipB = 0;
+        // 2026-12-08：超级岛里并进了倒计时 → 右边留一格给它，时间整体左移
+        bool superCd = (CdLayoutNow() == 2);
+        int  cdSlot  = SUPER_CD_SLOT;
+        DWORD tFmt = DT_CENTER|DT_VCENTER|DT_SINGLELINE;
+        if (superCd)
+        {
+            tr.right -= cdSlot;      // 右边那一格让给倒计时
+            tr.left  += 22;          // 时间贴左（内边距 22），不再是居中
+            tFmt = DT_LEFT|DT_VCENTER|DT_SINGLELINE;
+        }
+        // 倒计时飘进来的这一程，实时时间是"淡入"的（退回去时淡出）—— 不然会突然冒出来。
+        // 倒计时自己**不能**跟着淡：它就是那个"飘过去"的东西，全程都得看得见。
+        int  tA2 = tA;
+        if (g_cdFly) { int a = (int)(g_cdBlend * 170); if (a > 100) a = 100; tA2 = (int)(tA * a / 100); }
+        int  tACd = tA;
         drawTimeFlip(tr, timeStr, g_fBCur, g_fBOld, g_fBT0, &g_fBN, 8, sp ? (secJump ? 1 : 180) : 260,
                      hFontLarge, shadowColor, textColor,
-                     DT_CENTER|DT_VCENTER|DT_SINGLELINE, tA, &anyFlipB);
+                     tFmt, tA2, &anyFlipB);
         g_flipAnyBig = anyFlipB;
+        if (superCd)
+        {
+            // 倒计时这一行（"倒计时 04:32"）：落点从"岛正中"连续飘到"右格"。
+            // 跟小岛用同一套翻页状态（g_fC*），所以倒计时不会因为搬家而重新滚一次。
+            LONGLONG left2 = spCdEnd - NowMs();
+            int sec2 = (left2 > 0) ? (int)(left2 / 1000) : 0;
+            wchar_t cdTime[16]; swprintf_s(cdTime, L"%02d:%02d", sec2 / 60, sec2 % 60);
+            COLORREF cdCol = (Col().on && Col().set[3]) ? Col().c[3] : textColor;
+            if (rr > 0 && rr - NowMs() <= 60000) cdCol = RGB(255, 76, 76);   // 最后 60 秒进红区
+            // 超级岛只有 28 高，中文标签用小一号字（随融合进度从大岛字号缩过来）
+            int labFs = (int)(fsLarge * (1.0f - 0.40f * g_cdBlend));
+            if (labFs < 12) labFs = 12;
+            HFONT hFontLab = GetCachedFont(labFs, true);
+            SelectObject(Y, hFontLab);
+            SIZE wl = {}, wsp = {}, wt2 = {};
+            GetTextExtentPoint32W(Y, g_cdLabel, (int)wcslen(g_cdLabel), &wl);
+            GetTextExtentPoint32W(Y, L" ", 1, &wsp);
+            SelectObject(Y, hFontLarge);
+            GetTextExtentPoint32W(Y, cdTime, (int)wcslen(cdTime), &wt2);
+            int tot = wl.cx + wsp.cx + wt2.cx;
+            int cxMid  = (shapeRect.left + shapeRect.right) / 2;                 // 纯倒计时版的落点
+            int cxSlot = shapeRect.right - cdSlot + 8 + (cdSlot - 16) / 2;       // 融合版的落点（右格中间）
+            int cx = (int)(cxMid + (cxSlot - cxMid) * g_cdBlend);
+            int mx0 = cx - tot / 2;
+            RECT rl  = { mx0, oy, mx0 + wl.cx, oy + h };
+            RECT rt2 = { mx0 + wl.cx + wsp.cx, oy, mx0 + tot, oy + h };
+            RECT rls = rl; rls.left += 2; rls.top += 2; rls.right += 2; rls.bottom += 2;
+            stamp(rls, g_cdLabel, hFontLab, shadowColor, DT_LEFT|DT_VCENTER|DT_SINGLELINE, tACd);
+            stamp(rl,  g_cdLabel, hFontLab, cdCol,       DT_LEFT|DT_VCENTER|DT_SINGLELINE, tACd);
+            int anyFlipC2 = 0;
+            drawTimeFlip(rt2, cdTime, g_fCCur, g_fCOld, g_fCT0, &g_fCN, 8, 180,
+                         hFontLarge, shadowColor, cdCol,
+                         DT_CENTER|DT_VCENTER|DT_SINGLELINE, tACd, &anyFlipC2);
+            anyFlipB = 1;            // 每秒都要重绘
+        }
 
         if (showInfo && aBig > 0)     // 顶部那行小标签（上课了/下课了/时间到！）仍按 aBig 淡出
         {
@@ -4368,7 +4609,7 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
     {
         wchar_t miniStr[48];
         wchar_t cdTime[16] = {0};
-        if (pp && !nt)
+        if (CdLayoutNow() == 1)   // 纯倒计时版：摆在整块岛正中（超级岛那一份在 3a 里画）
         {
             LONGLONG left = rr - NowMs();
             int sec = (int)(left / 1000);
@@ -4381,11 +4622,9 @@ R = (int)(R * dim); chanG = (int)(chanG * dim); B = (int)(B * dim);
         {
         // 最后 60 秒进"红区"：时间变红，提醒该收尾了（我明确不要跳动）
         COLORREF cdCol = (Col().on && Col().set[3]) ? Col().c[3] : textColor;
-        if (pp && !nt)
-        {
-            LONGLONG leftMs = rr - NowMs();
-            if (leftMs > 0 && leftMs <= 60000) cdCol = RGB(255, 76, 76);
-        }
+        // 2026-12-05：红区跨过 00:00 也保持红。原来要求 leftMs > 0，倒计时一归零
+        // 就跳回金色，而这块岛还要挂 1 秒左右才收 —— 用户看到的就是"到点了反而变金一下"。
+        if (!nt && rr > 0 && rr - NowMs() <= 60000) cdCol = RGB(255, 76, 76);
         // 电表式翻页（2026-11-23 用户确认：真·翻页钟，每秒一翻）——
         // 标签不动；时间 "MM:SS" 按组翻：只有秒变只翻秒，分秒都变分组齐翻（180ms）。
         // 布局：label + 空格 + 时间，整体居中（和原来整串居中一致）。
@@ -4485,6 +4724,21 @@ static void SideTick()
     // 2026-11-29：只要还有副岛（尤其停靠中的），窗口就必须可见 —— 补一道保险
     if ((SideAnim_Occupying() || SideAnim_Active()) && hMain && !IsWindowVisible(hMain))
         ShowWindow(hMain, SW_SHOW);
+    // 2026-12-05 兜底（交接单 #1）：倒计时在跑，旁边却没有"活着"的时间副岛 → 每帧补一次，限流 1.2s。
+    // 原来只有几个特定入口调 SideShowTimeIfNeeded，一旦那次被残影挡住就再没人补，
+    // 于是"有时不出现、重启反而必现"（重启时槽位是空的，不会被挡）。
+    if (!g_docked && !g_examOn && !SideSwallowed() && !sp &&
+        (g_cdManual || (pp && !nt && rr > NowMs())))
+    {
+        static LONGLONG s_nextTry = 0;
+        LONGLONG nn = NowMs();
+        if (nn >= s_nextTry)
+        {
+            s_nextTry = nn + 1200;
+            int ts = SideTimeSlot();
+            if (ts < 0 || !SideAnim_Alive(ts)) SideShow(SIDE_TIME, NULL);
+        }
+    }
     // 2026-11-29：停靠的副岛被点开、滑回副位之后，窗口得自己收起来
     //（MINI_OUT 收尾时为了显示副岛没藏窗口，这里补一刀）
     if (!SideAnim_Active()) g_docked = false;      // 副岛全没了 → 解除停靠锁
@@ -4520,11 +4774,39 @@ static void SideHide(int kind)
     SideAnim_Hide(kind);
 }
 
+// 2026-12-05 用户：大岛一出来，副岛就得被吞掉（只有播放器大岛例外 —— 它的封面本来就是内容）。
+// 以前副岛一直赖在旁边，大岛越宽它越显得像贴错位置的便签。
+static bool SideSwallowed()
+{
+    if (ply) return false;
+    if (islandMode == MODE_BIG_IN || islandMode == MODE_BIG_HOLD ||
+        islandMode == MODE_BIG_OUT || islandMode == MODE_HOLIDAY) return true;
+    if (islandMode == MODE_TO_BIG && gJ == MODE_BIG_HOLD) return true;
+    return false;
+}
+
+// 立刻把副岛全收（DLL 自己带淡出动画）；只在刚踏进大岛那一帧调用，别每帧刷。
+// 2026-12-05：被吞掉的时间副岛记一笔"欠挂"，等淡出走完再补回来。
+//   —— 不能当场补：SideHide 是带淡出的，动画期间 SideAnim_Kind 仍然报 SA_TIME，
+//      SideShowTimeIfNeeded 一看"已经有了"就 return，补了个寂寞（这就是 #1 那个"副岛随机不弹"的成因之一）。
+static bool g_sideReshow = false;
+static void SideSwallowNow()
+{
+    if (ply) return;
+    for (int k = 0; k < 2; k++)
+        if (SideAnim_Kind(k) == SA_TIME) { g_sideReshow = true; break; }
+    if (SideAnim_Active()) SideHide(-1);
+}
+
 // 2026-11-29（用户）：倒计时一弹，副岛（实时时间）必须跟着出现在旁边；已经有了就不重复加。
 // 这套和"副岛走天空背景"配套：副岛显示的是主岛同一块天空的延续，不会有第二个太阳。
 static void SideShowTimeIfNeeded()
 {
-    if (SideAnim_Kind(0) == SA_TIME || SideAnim_Kind(1) == SA_TIME) return;
+    if (SideSwallowed()) return;      // 大岛在场：补也补不上去，别跟吞并逻辑打架
+    // 2026-12-05：用 Alive 而不是 Kind。收起动画期间 Kind 还是 SA_TIME，
+    // 老判据会认定"已经有了"直接 return —— 补挂永远补不上，就是那个"副岛随机不弹"。
+    if ((SideAnim_Kind(0) == SA_TIME && SideAnim_Alive(0)) ||
+        (SideAnim_Kind(1) == SA_TIME && SideAnim_Alive(1))) return;
     SideShow(SIDE_TIME, NULL);
 }
 
@@ -5138,7 +5420,7 @@ void MigrateFromTurbo()
     {
         DWORD nl = 256, dl = sizeof(buf), ty = 0;
         if (RegEnumValueW(ok, i, nm, &nl, NULL, &ty, buf, &dl) != ERROR_SUCCESS) break;
-        if (nm[0] == L'A' && nm[1] == L'i') continue;      // AiKey / AiHist* / AiKeyPurged 不搬（V1.3 也没有 AI 岛）
+        if (nm[0] == L'A' && nm[1] == L'i') continue;      // 老版本 AI 岛的配置（含已废弃的密钥）一律不往新键里搬
         if (!_wcsicmp(nm, L"ExamMode")) continue;          // 考试模式是状态，不是偏好（ExamPwd 继续搬）
         RegSetValueExW(nk, nm, 0, ty, buf, dl);
     }
@@ -5181,6 +5463,15 @@ void LoadAlarmTimes()
     for (int i=0;i<pc;i++)
     {
         if (!g_segOn[i]) continue;          // 被我删掉的段：不生成闹钟
+        // 2026-12-08 用户：午自习/午休**不算课**。
+        //   以前它跟正课一样生成上下课闹钟 → 岛上的「下节课是」拿它当下一节（第4节下课报出午自习的科目），
+        //   从第五节起整条课表看着像整体错后一节，12:30 还白打一次上课铃。
+        //   这里直接把这一类排除出闹钟表：不打铃、不弹上下课/课表、不参与"下节课"。
+        //   课表窗口里那一行照旧显示（数据还在，只是不当课用）。
+        {
+            const wchar_t* snm = SlotName(i);
+            if (snm && (wcsstr(snm, L"午自习") || wcsstr(snm, L"午休"))) continue;
+        }
         int sh, sm, eh, em;
         if (useRuntime)
         {
@@ -5502,7 +5793,23 @@ static bool EnsureInstalledOrRun()
             swprintf_s(from, L"%lssideanim.dll", base);
             swprintf_s(to, L"%ls\\sideanim.dll", dir);
             if (_wcsicmp(from, to) != 0 && GetFileAttributesW(from) != INVALID_FILE_ATTRIBUTES)
-                CopyFileW(from, to, FALSE);
+            {
+                // 2026-12-08：修"刚拷完第一次启动就报缺 dll，第二次才好"。
+                // 拷贝偶发失败（目标被占用 / 杀软刚扫过 / 文件还没落盘），以前只拷一次就不管了，
+                // 紧接着 CreateProcess 拉起来的那个 exe 自然找不到 dll。
+                // 现在重试 3 次，并且按**文件大小**核对，拷不完整就当没拷 —— 后面有兜底会原地跑便携版。
+                bool ok = false;
+                for (int t = 0; t < 3 && !ok; t++)
+                {
+                    if (CopyFileW(from, to, FALSE)) ok = true;
+                    else Sleep(120);
+                }
+                WIN32_FILE_ATTRIBUTE_DATA fa1 = {0}, fa2 = {0};
+                if (ok && GetFileAttributesExW(from, GetFileExInfoStandard, &fa1) &&
+                    GetFileAttributesExW(to, GetFileExInfoStandard, &fa2))
+                    if (fa1.nFileSizeLow != fa2.nFileSizeLow) ok = false;
+                if (!ok) DeleteFileW(to);      // 半截文件比没有更坑：删掉，让兜底走便携版
+            }
 
             swprintf_s(from, L"%lssideanim.ini", base);
             swprintf_s(to, L"%ls\\sideanim.ini", dir);
@@ -5538,9 +5845,11 @@ void AnimTick(IslandState& IS)
     if (islandMode == MODE_BIG_IN)
     {
         // 弹出：先胖一圈再弹回来
+        if (animStep == 0) SideSwallowNow();      // 2026-12-05：大岛一冒头就把副岛全吞了
         float t = (float)animStep / AnimSteps(ANIMATION_STEPS);
         if (t > 1.0f) t = 1.0f;
         I = t;
+        g_geoP = springH(t);
         islandW  = (int)(ISLAND_MIN_WIDTH  + (bigW - ISLAND_MIN_WIDTH) * springW(t));
         islandH = (int)(ISLAND_MIN_HEIGHT + (bigH - ISLAND_MIN_HEIGHT) * springH(t));
         islandY      = (int)(ISLAND_FINAL_Y * springY(t));
@@ -5580,13 +5889,17 @@ void AnimTick(IslandState& IS)
         // 目标是"小岛"还是"迷你岛"由此刻的 gw/gh/gy/gJ 决定 —— 大岛→小岛 / 大岛→迷你岛 / 小岛→迷你岛共用这里
         float t = (float)oo / AnimSteps(ANIMATION_STEPS);
         if (t > 1.0f) t = 1.0f;
+        g_geoP = springH(t);
         islandW = (int)(ae + (gw - ae) * springW(t));
         islandH = (int)(an + (gh - an) * springH(t));
         islandY = (int)(ao + (gy - ao) * springY(t));
         islandX = (B - islandW) / 2;
         vv = vv0 + (vt - vv0) * t;
         sf = sf0 + (sf1 - sf0) * t;
+        if (oo == 0) spMix0 = spMix;      // 2026-12-10：起点取"当前实际值"，别用上次遗留的 spMix0
         spMix = spMix0 + (spMixT - spMix0) * t;
+        // 2026-12-08：倒计时文字正在飘回小岛正中 → 落点从右格往正中退
+        if (g_cdFly) g_cdBlend = 1.0f - easeInOutCubic(t);
         oo++;
         if (oo > AnimSteps(ANIMATION_STEPS))
         {
@@ -5595,6 +5908,8 @@ void AnimTick(IslandState& IS)
             vv = vt; sf = sf1; spMix = spMixT;
             islandMode = gJ;
             if (islandMode == MODE_NOTCH_HOLD) { nt = true; na = NowMs(); nv = 255; ai = -1; }   // 落到迷你岛
+            if (islandMode == MODE_MINI_HOLD) { nt = false; spCd = false; spCdEnd = 0; }   // 落回倒计时小岛
+            g_cdFly = false; g_cdBlend = 1.0f;
         }
         UpdateIslandDisplay(hMain, 1.0f, 255);
     }
@@ -5602,15 +5917,20 @@ void AnimTick(IslandState& IS)
     {
         // 放大变身：从起始尺寸（ae/an/ao）接到目标尺寸（gw/gh/gy），同样带果冻，文字交叉渐变。
         // 大岛目标时 gJ=3（定格显示大岛）；小岛目标时 gJ=7 —— 小岛→大岛 / 迷你岛→大岛 / 迷你岛→小岛共用这里
-        float t = (float)oo / MINI_STEPS;
+        if (oo == 0 && gJ == MODE_BIG_HOLD) SideSwallowNow();   // 2026-12-05：长成大岛也吞副岛
+        float t = (float)oo / AnimSteps(MINI_STEPS);
         if (t > 1.0f) t = 1.0f;
+        g_geoP = springH(t);
         islandW = (int)(ae + (gw - ae) * springW(t));
         islandH = (int)(an + (gh - an) * springH(t));
         islandY = (int)(ao + (gy - ao) * springY(t));
         islandX = (B - islandW) / 2;
         vv = vv0 + (vt - vv0) * t;
         sf = sf0 + (sf1 - sf0) * t;
+        if (oo == 0) spMix0 = spMix;      // 2026-12-10：起点取"当前实际值"，别用上次遗留的 spMix0
         spMix = spMix0 + (spMixT - spMix0) * t;
+        // 2026-12-08：倒计时小岛 → 超级岛，倒计时文字从岛正中飘到右格
+        if (g_cdFly) g_cdBlend = easeInOutCubic(t);
         if (plyMix)
         {
             // 「下课了」→ 播放器：前 40% 旧字先淡出，后 65% 播放器再淡入（直接对切会显得糊）。
@@ -5621,7 +5941,7 @@ void AnimTick(IslandState& IS)
             plyA = 255.0f * inT;
         }
         oo++;
-        if (oo > MINI_STEPS)
+        if (oo > AnimSteps(MINI_STEPS))
         {
             oo = 0;
             islandW = gw; islandH = gh; islandY = gy; islandX = (B - islandW) / 2;
@@ -5630,15 +5950,17 @@ void AnimTick(IslandState& IS)
             islandMode = gJ;
             if (islandMode == MODE_BIG_HOLD) hideAtMs = NowMs() + DISPLAY_DURATION_MS;   // 变身完 → 照常定格显示大岛
             if (islandMode == MODE_MINI_HOLD) { vv = 1.0f; }                       // 落到小岛
+            if (islandMode == MODE_NOTCH_HOLD) { nt = true; na = NowMs(); nv = 255; ai = -1; }   // 落到迷你岛/超级岛
+            g_cdFly = false; g_cdBlend = 1.0f;
         }
         UpdateIslandDisplay(hMain, 1.0f, 255);
     }
     else if (islandMode == MODE_NOTCH_IN)
     {
         // 迷你岛弹出：从屏幕边缘上方"落"下来，宽高一起长，带一点果冻
-        float t = (float)animStep / MINI_STEPS;
+        float t = (float)animStep / AnimSteps(MINI_STEPS);
         if (t > 1.0f) t = 1.0f;
-        int tw3 = sp ? SUPER_WIDTH : NOTCH_WIDTH;
+        int tw3 = sp ? g_superW : NOTCH_WIDTH;
         int th3 = sp ? SUPER_HEIGHT : NOTCH_HEIGHT;
         int ty3 = sp ? SUPER_Y : NOTCH_Y;
         islandW = (int)(ISLAND_MIN_WIDTH  + (tw3 - ISLAND_MIN_WIDTH ) * springW(t));
@@ -5677,18 +5999,21 @@ void AnimTick(IslandState& IS)
     else if (islandMode == MODE_NOTCH_OUT)
     {
         // 迷你岛收回：反向走一遍（缩回去 + 滑出屏幕边缘上方）
-        float t = 1.0f - (float)P / MINI_STEPS;
+        float t = 1.0f - (float)P / AnimSteps(MINI_STEPS);
         if (t < 0.0f) t = 0.0f;
-        int tw3 = sp ? SUPER_WIDTH : NOTCH_WIDTH;
+        // 2026-12-05：收回统一用 easeInOutCubic（跟大岛收回同一条），原来这里用弹簧反着跑，
+        // 和大岛收回手感两样——弹簧那套只留给"进"（过冲才是果冻），"出"一律单调缩回。
+        float e = easeInOutCubic(t);
+        int tw3 = sp ? g_superW : NOTCH_WIDTH;
         int th3 = sp ? SUPER_HEIGHT : NOTCH_HEIGHT;
         int ty3 = sp ? SUPER_Y : NOTCH_Y;
-        islandW = (int)(ISLAND_MIN_WIDTH  + (tw3 - ISLAND_MIN_WIDTH ) * springW(t));
-        islandH = (int)(ISLAND_MIN_HEIGHT + (th3 - ISLAND_MIN_HEIGHT) * springH(t));
-        islandY = (int)((ty3 + th3) * springY(t)) - th3;   // 反向：缩回屏幕上方
+        islandW = (int)(ISLAND_MIN_WIDTH  + (tw3 - ISLAND_MIN_WIDTH ) * e);
+        islandH = (int)(ISLAND_MIN_HEIGHT + (th3 - ISLAND_MIN_HEIGHT) * e);
+        islandY = (int)((ty3 + th3) * e) - th3;   // 反向：缩回屏幕上方
         islandX = (B - islandW) / 2;
         sf = 0.0f;
         P++;
-        if (P > MINI_STEPS)
+        if (P > AnimSteps(MINI_STEPS))
         {
             P = 0; nt = false; sf = 0.0f; islandMode = MODE_IDLE;
             {   // 刚收掉迷你岛，若此刻正处课间 → 把倒计时的常驻小岛补上
@@ -5714,16 +6039,17 @@ void AnimTick(IslandState& IS)
     else if (islandMode == MODE_MINI_OUT)
     {
         // 常驻小岛收回（与大岛收回同一套平滑逻辑）
-        float t = (float)P / SLIDEOUT_STEPS;
+        float t = (float)P / AnimSteps(SLIDEOUT_STEPS);
         if (t > 1.0f) t = 1.0f;
         I = 1.0f - t;
         float k = 1.0f - easeInOutCubic(t);
+        g_geoP = k;
         islandY = (int)(ISLAND_FINAL_Y * k);
         islandW = (int)(MINI_WIDTH  * k);
         islandH = (int)(MINI_HEIGHT * k);
         islandX = (B - islandW) / 2;
         P++;
-        if (P > SLIDEOUT_STEPS)
+        if (P > AnimSteps(SLIDEOUT_STEPS))
         {
             P = 0;
             islandMode = MODE_IDLE;
@@ -5740,17 +6066,18 @@ void AnimTick(IslandState& IS)
     else if (islandMode == MODE_BIG_OUT)
     {
         // 收回：平滑收缩上移，不抖
-        float t = (float)P / SLIDEOUT_STEPS;
+        float t = (float)P / AnimSteps(SLIDEOUT_STEPS);
         if (t > 1.0f) t = 1.0f;
         I = 1.0f - t;
         float p = easeInOutCubic(t);            // 起步与收尾速度都为 0 → 全程顺滑，无突兀
         float k = 1.0f - p;
+        g_geoP = k;
         islandY      = (int)(ISLAND_FINAL_Y * k);
         islandW  = (int)(bigW * k);
         islandH = (int)(bigH * k);
         islandX      = (B - islandW) / 2;
         P++;
-        if (P > SLIDEOUT_STEPS)
+        if (P > AnimSteps(SLIDEOUT_STEPS))
         {
             P = 0;
             // 播放器岛在收回这段要一直保持"播放器内容"（不然会闪一下普通闹钟的字），到这儿才真正结束
@@ -5763,6 +6090,8 @@ void AnimTick(IslandState& IS)
                 animStep = 0; vv = 1.0f;
                 sf = 0.0f; sf0 = 0.0f; sf1 = 0.0f;   // 小岛＝普通圆角
                 islandMode = MODE_MINI_IN; R = NowMs();
+                // 2026-12-05：大岛吞掉的副岛，回到小岛时补回来（倒计时还在跑就必须有时间副岛）
+                SideShowTimeIfNeeded();
                 return;
             }
             if (ns && !g_mgOn)            // 没有小岛等着、但迷你岛开着 → 挂成迷你岛
@@ -5881,6 +6210,13 @@ bool NextBreakTarget(LONGLONG* outTargetMs)
 // 常驻小岛心跳（约 33ms）：刷倒计时 / 课间结束就收 / 提示淡入淡出 / 到秒才重绘
 void MiniHoldTick()
 {
+    // 2026-12-05：大岛把时间副岛吞掉之后又收回成小岛 → 这里把欠着的那份补回来。
+    // 等 SideAnim_Active() 落回 0 才补，避免淡出途中被"已经有了"挡回去。
+    if (g_sideReshow && !SideAnim_Active())
+    {
+        g_sideReshow = false;
+        if ((g_cdManual || pp) && !nt && !g_examOn) SideShowTimeIfNeeded();
+    }
     if (g_cdManual) { nt = false; pp = true; bb = true; }   // 手动倒计时：稳稳待在小岛形态，别被迷你岛的文本分支吃掉
 #ifdef B3_LOG
     {
@@ -6399,6 +6735,13 @@ void LoadSkyCfg()
         if (RegQueryValueEx(h2, L"SkyAnimReplay", NULL, NULL, (LPBYTE)&a, &sz) == ERROR_SUCCESS) skyReplay = (a != 0);
         sz = sizeof(DWORD); DWORD pf = 1;
         if (RegQueryValueEx(h2, L"PageFlip", NULL, NULL, (LPBYTE)&pf, &sz) == ERROR_SUCCESS) pageFlipAnim = (pf != 0);
+        sz = sizeof(DWORD); DWORD fm = 1;
+        if (RegQueryValueEx(h2, L"FlipMode", NULL, NULL, (LPBYTE)&fm, &sz) == ERROR_SUCCESS)
+        {
+            g_flipMode = (int)fm;
+            if (g_flipMode < 0) g_flipMode = 0;
+            if (g_flipMode > 3) g_flipMode = 3;
+        }
         sz = sizeof(DWORD);
         if (RegQueryValueEx(h2, L"NotchAlpha", NULL, NULL, (LPBYTE)&b, &sz) == ERROR_SUCCESS) notchA = (int)b;
         sz = sizeof(DWORD);
@@ -6477,6 +6820,23 @@ bool PeriodEnabled(int i)
 void SetPeriodEnabled(int i, bool en)
 {
     for (auto& a : jj) if (a.period == i) a.enabled = en;
+}
+
+// 2026-12-08（用户）：一节里"上课铃/下课铃/弹窗/课表"四个开关的总和。
+// "到点弹岛"那个框改成三态总闸：4=对勾、0=空、1~3=减号。
+static int PerOnCount(int i)
+{
+    if (i < 0 || i >= 11) return 0;
+    int n = 0;
+    if (bellUp[i]) n++;
+    if (bellDn[i]) n++;
+    if (popOn[i]) n++;
+    if (schedPopOn[i]) n++;
+    return n;
+}
+static void PerApplyMaster(int i)
+{
+    SetPeriodEnabled(i, PerOnCount(i) > 0);   // 四个全关 = 这一节整体停用
 }
 
 void LoadPeriodEnabled()
@@ -6593,6 +6953,7 @@ LONGLONG plyHintUntil = 0;
 void ShowPlayerIsland()
 {
     if (g_examOn) return;           // 考试模式：播放器岛也不许弹
+    ExitSuperForm();                // 从超级岛过来：先清蓝渐变
     // 2026-11-29：占用主位的副岛先收掉（同上：别让它叠在播放器大岛上）
     if (SideAnim_Occupying())
     {
@@ -6873,6 +7234,7 @@ HWND sNotchA = NULL, sNotchAPct = NULL; // 迷你岛静止透明度滑块 + 百�
 HWND sSkyRe = NULL, sSkyGo = NULL;      // 天空动画：重播 / 直接变
 HWND sPageFlip[2] = {NULL, NULL};
 static HWND sSecRoll = NULL, sSecJumpR = NULL;   // 2026-12-05：秒针 滚动/跳秒       // 页面切换：翻页渐隐 / 直接切换（2026-11-25 C）
+static HWND sFlipR[4] = {0};                     // 2026-12-10：翻页方式 5 选 1
 HWND sSkyMode[2] = {0};                 // 底板模式：0=天气 1=纯色
 HFONT sFont = NULL;
 #define ID_NAV_BASE 1100       // 左侧导航按钮：1100..1104
@@ -6914,6 +7276,7 @@ static std::wstring g_checkMsg;   // 打开设置时自检出来的问题（每�
 #define ID_COURSE_IMPORT 1278   // 2026-11-29：导入 Excel 课表
 #define ID_COURSE_RESET  1280
 #define ID_CLEAN_OLD    1281  // 更多页：清理旧版残留
+#define ID_ABOUT_URL    1282  // 更多页"关于"里的 GitHub 链接（点一下用浏览器打开）
 #define ID_CELL_BASE     1300  // 课表格子 EDIT：1300 + row*5 + col（最多 22*5=110 → 1300..1409）
 static HWND sCleanInfo = NULL;   // 更多页显示扫描结果
 static HWND sCourseCombo = NULL, sSchedCombo = NULL, g_courseHint = NULL;
@@ -6985,6 +7348,10 @@ static HWND sSubTab[SUB_PAGES] = { 0 };
 #define ID_PAGE_DIRECT     1098   // 页面切换：直接切换（老样式）
 #define ID_SEC_ROLL   2120   // 秒针：滚动
 #define ID_SEC_JUMP   2121   // 秒针：跳秒
+#define ID_FLIP_0     2130   // 翻页方式：电表式（级联）
+#define ID_FLIP_1     2131   // 翻页方式：同步
+#define ID_FLIP_2     2132   // 翻页方式：3D 折叠
+#define ID_FLIP_3     2133   // 翻页方式：瞬切
 
 // GUI 专用字体（2026-11-21）：自绘控件的字发虚，是因为借了 GetCachedFont 的
 // ANTIALIASED_QUALITY（无 ClearType）—— 那套是给岛的灰度蒙版用的，ClearType 会破坏蒙版。
@@ -7002,13 +7369,36 @@ static HFONT GetGuiFont(int size, bool bold)
     return f;
 }
 
+// 2026-12-08：中文必须显式用雅黑。Segoe UI 没有 CJK 字形，靠系统逐字回退，
+// 15px 下"课"的言字旁只剩 1px，回退字体一渲染就没了 —— 这就是"课表"看着像"果表"的根。
+// 岛上的字一直用雅黑，所以只有设置界面出这个问题。
+static HFONT GetCjkFont(int size, bool bold)
+{
+    static std::map<int, HFONT> cjkFonts[2];
+    std::map<int, HFONT>& m = cjkFonts[bold ? 1 : 0];
+    auto it = m.find(size);
+    if (it != m.end()) return it->second;
+    HFONT f = CreateFont(size, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei");
+    m[size] = f;
+    return f;
+}
+
 static HFONT SetUiFont()
 {
     if (sFont) return sFont;
     NONCLIENTMETRICSW ncm;
     ncm.cbSize = sizeof(ncm);
     if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
-        sFont = CreateFontIndirectW(&ncm.lfMessageFont);
+    {
+        // 2026-12-08：系统默认界面字体是 Segoe UI，**没有中文字形**，中文靠逐字回退，
+        // 字号一小小（12px）"课"的言字旁就被回退字体画丢了，列头"课表"看着像"果表"。
+        // 字号/字重都沿用系统的，只把字面换成微软雅黑。
+        LOGFONTW lf = ncm.lfMessageFont;
+        wcscpy_s(lf.lfFaceName, L"Microsoft YaHei");
+        sFont = CreateFontIndirectW(&lf);
+    }
     if (!sFont) sFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     return sFont;
 }
@@ -8078,21 +8468,27 @@ void SetSyncControls()
         if (i < pc)
         {
             SetWindowTextW(sPeriod[i], SlotName(i));
-            SendMessageW(sPeriod[i], BM_SETCHECK, PeriodEnabled(i) ? BST_CHECKED : BST_UNCHECKED, 0);
+            // 2026-12-08：三态总闸 —— 四个开关全开=对勾，全关=空，1~3 个开=减号。
+            // 控件是 BS_OWNERDRAW，BM_SETCHECK(BST_INDETERMINATE) 不生效（那是 3STATE 样式才认的），
+            // 所以三态存在控件属性 "tri" 里（0=空 1=对勾 2=减号），由自绘去读。
+            int onN = PerOnCount(i);
+            SetPropW(sPeriod[i], L"tri", (HANDLE)(onN == 4 ? 1 : (onN == 0 ? 0 : 2)));
+            SendMessageW(sPeriod[i], BM_SETCHECK, onN > 0 ? BST_CHECKED : BST_UNCHECKED, 0);
         }
         ShowWindow(sPeriod[i], (gCurPage == 1 && i < pc && g_segOn[i]) ? SW_SHOW : SW_HIDE);
-        // 两个铃：跟着总开关走 —— 关掉时只是灰掉，不影响"到点弹岛"那一列
+        // 两个铃：2026-12-08 起不再跟"播放提示音"总开关联动禁用 ——
+        // 用户明确要求"就算总开关关着，也得能把这节的铃关掉"。
         if (sBellUp[i])
         {
             ShowWindow(sBellUp[i], (gCurPage == 1 && i < pc && g_segOn[i]) ? SW_SHOW : SW_HIDE);
             SendMessageW(sBellUp[i], BM_SETCHECK, bellUp[i] ? BST_CHECKED : BST_UNCHECKED, 0);
-            EnableWindow(sBellUp[i], fuck ? TRUE : FALSE);
+            EnableWindow(sBellUp[i], TRUE);
         }
         if (sBellDn[i])
         {
             ShowWindow(sBellDn[i], (gCurPage == 1 && i < pc && g_segOn[i]) ? SW_SHOW : SW_HIDE);
             SendMessageW(sBellDn[i], BM_SETCHECK, bellDn[i] ? BST_CHECKED : BST_UNCHECKED, 0);
-            EnableWindow(sBellDn[i], fuck ? TRUE : FALSE);
+            EnableWindow(sBellDn[i], TRUE);
         }
         if (sBellUpVol[i])
         {
@@ -8155,6 +8551,8 @@ void SetSyncControls()
     if (sPageFlip[0]) SendMessageW(sPageFlip[0], BM_SETCHECK,  pageFlipAnim ? BST_CHECKED : BST_UNCHECKED, 0);
     if (sSecRoll)  SendMessageW(sSecRoll,  BM_SETCHECK, !secJump ? BST_CHECKED : BST_UNCHECKED, 0);
     if (sSecJumpR) SendMessageW(sSecJumpR, BM_SETCHECK,  secJump ? BST_CHECKED : BST_UNCHECKED, 0);
+    for (int fi = 0; fi < 4; fi++)
+        if (sFlipR[fi]) SendMessageW(sFlipR[fi], BM_SETCHECK, (fi == g_flipMode) ? BST_CHECKED : BST_UNCHECKED, 0);
     if (sPageFlip[1]) SendMessageW(sPageFlip[1], BM_SETCHECK, !pageFlipAnim ? BST_CHECKED : BST_UNCHECKED, 0);
     RefreshSchedList();          // 2026-11-25（D）：主页作息列表跟着同步
     // 2026-11-28：弹窗开关同步
@@ -8166,13 +8564,13 @@ void SetSyncControls()
         {
             ShowWindow(sPopChk[i3], (gCurPage == 1 && i3 < pc && g_segOn[i3]) ? SW_SHOW : SW_HIDE);
             SendMessageW(sPopChk[i3], BM_SETCHECK, popOn[i3] ? BST_CHECKED : BST_UNCHECKED, 0);
-            EnableWindow(sPopChk[i3], popUpAll || popDnAll ? TRUE : FALSE);
+            EnableWindow(sPopChk[i3], TRUE);
         }
         if (sSchedPopChk[i3])
         {
             ShowWindow(sSchedPopChk[i3], (gCurPage == 1 && i3 < pc && g_segOn[i3]) ? SW_SHOW : SW_HIDE);
             SendMessageW(sSchedPopChk[i3], BM_SETCHECK, schedPopOn[i3] ? BST_CHECKED : BST_UNCHECKED, 0);
-            EnableWindow(sSchedPopChk[i3], popDnAll ? TRUE : FALSE);
+            EnableWindow(sSchedPopChk[i3], TRUE);
         }
     }
     if (sExam)      SendMessageW(sExam, BM_SETCHECK, g_examOn ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -8471,14 +8869,23 @@ LRESULT CALLBACK SetProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         if (id >= ID_PERIOD_BASE && id < ID_PERIOD_BASE + 11)
         {
-            SendMessageW(hMain, WM_COMMAND, (WPARAM)id, 0);     // 复用主窗口那套（勾选 + 存盘）
-            SetSyncControls();
+            // 2026-12-08：三态总闸。全开 → 全关；其余（含减号）→ 全开。
+            int b = id - ID_PERIOD_BASE;
+            if (b >= 0 && b < pc)
+            {
+                bool allOn = (PerOnCount(b) == 4);
+                bellUp[b] = !allOn; bellDn[b] = !allOn;
+                popOn[b]  = !allOn; schedPopOn[b] = !allOn;
+                SetPeriodEnabled(b, !allOn);
+                SavePeriodEnabled(); SetSyncControls();
+            }
             return 0;
         }
         if (id >= ID_BELLUP_BASE && id < ID_BELLUP_BASE + 11)
         {
             int b = id - ID_BELLUP_BASE;
             bellUp[b] = !bellUp[b];
+            PerApplyMaster(b);
             SaveAudioCfg(); SetSyncControls();
             return 0;
         }
@@ -8486,6 +8893,7 @@ LRESULT CALLBACK SetProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             int b = id - ID_BELLDN_BASE;
             bellDn[b] = !bellDn[b];
+            PerApplyMaster(b);
             SaveAudioCfg(); SetSyncControls();
             return 0;
         }
@@ -8719,6 +9127,12 @@ LRESULT CALLBACK SetProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             return 0;
         }
+        if (id == ID_ABOUT_URL)
+        {
+            // 关于页那行 GitHub 网址：点一下丢给默认浏览器
+            ShellExecuteW(NULL, L"open", L"https://github.com/subushijiben/mobile", NULL, NULL, SW_SHOWNORMAL);
+            return 0;
+        }
         // ⚠️ 这两个必须**单独一段、放在前面**：下面那一大串 case 是"共用同一个转发块"的，
         // 把新的 case 插到它们中间，会让前面的 ID（开机自启动/立即测试…）一起掉进新分支里
         // 直接 return，等于把那些按钮全废掉（踩过）。
@@ -8738,6 +9152,7 @@ LRESULT CALLBACK SetProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             int i2 = id - ID_POPGRID_BASE;
             popOn[i2] = !popOn[i2];
+            PerApplyMaster(i2);
             SavePeriodEnabled(); SetSyncControls();
             return 0;
         }
@@ -8745,6 +9160,7 @@ LRESULT CALLBACK SetProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             int i2 = id - ID_SCHEDPOP_BASE;
             schedPopOn[i2] = !schedPopOn[i2];
+            PerApplyMaster(i2);
             SavePeriodEnabled(); SetSyncControls();
             return 0;
         }
@@ -8777,6 +9193,19 @@ LRESULT CALLBACK SetProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             {
                 DWORD v = secJump ? 1 : 0;
                 RegSetValueExW(k, L"SecJump", 0, REG_DWORD, (BYTE*)&v, sizeof(v));
+                RegCloseKey(k);
+            }
+            SetSyncControls();
+            return 0;
+        }
+        if (id >= ID_FLIP_0 && id <= ID_FLIP_3)
+        {
+            g_flipMode = id - ID_FLIP_0;
+            HKEY k;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, REGKEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS)
+            {
+                DWORD v = (DWORD)g_flipMode;
+                RegSetValueExW(k, L"FlipMode", 0, REG_DWORD, (BYTE*)&v, sizeof(v));
                 RegCloseKey(k);
             }
             SetSyncControls();
@@ -8902,11 +9331,14 @@ LRESULT CALLBACK SetProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             COLORREF cb = sel ? RGB(58,110,200) : (down ? RGB(230,233,240) : RGB(243,244,247));
             // G1：胶囊统一超椭圆画笔（n=2 圆端 + 抗锯齿），平涂无描边
             DrawSquircleDC(dc, rr, rad, 2.0, pageBg, cb, cb, 0.0);
-            wchar_t txt[32] = {0}; GetWindowTextW(ds->hwndItem, txt, 32);
+            wchar_t txt[32] = { 0 };
+            GetWindowTextW(ds->hwndItem, txt, 32);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, sel ? RGB(255,255,255) : RGB(70,76,88));
-            HFONT f = GetGuiFont(15, sel); HGDIOBJ of = SelectObject(dc, f);
-            DrawTextW(dc, txt, -1, &rr, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+            SetTextColor(dc, sel ? RGB(255, 255, 255) : RGB(70, 76, 88));
+            HFONT f = GetCjkFont(16, sel); HGDIOBJ of = SelectObject(dc, f);
+            // 2026-12-08：字号 15→16 + 显式雅黑（Segoe UI 没 CJK，回退字体把言字旁吃掉了）
+            RECT tr2 = rr; InflateRect(&tr2, 6, 0);
+            DrawTextW(dc, txt, -1, &tr2, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
             SelectObject(dc, of);
             return TRUE;
         }
@@ -8930,9 +9362,10 @@ LRESULT CALLBACK SetProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             GetWindowTextW(ds->hwndItem, txt, 32);
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, sel ? RGB(255, 255, 255) : RGB(70, 76, 88));
-            HFONT f = GetGuiFont(15, sel);
+            HFONT f = GetCjkFont(16, sel);
             HGDIOBJ of = SelectObject(dc, f);
-            DrawTextW(dc, txt, -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            RECT tr2 = rr; InflateRect(&tr2, 6, 0);
+            DrawTextW(dc, txt, -1, &tr2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(dc, of);
             return TRUE;
         }
@@ -8954,12 +9387,20 @@ LRESULT CALLBACK SetProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             int box = hgt - 8; if (box > 20) box = 20; if (box < 12) box = 12;
             int bx = rr.left + 2, by = rr.top + (hgt - box) / 2;
             bool on = SendMessageW(ds->hwndItem, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            // 2026-12-08：三态（"到点弹岛"总闸用）—— 减号 = 这一节四个开关里有 1~3 个关着。
+            // 自绘控件是 BS_OWNERDRAW，不接受 BM_SETCHECK 的"不确定"态，所以状态存在 tri 属性里。
+            bool ind = false;
+            {
+                LRESULT tri = (LRESULT)GetPropW(ds->hwndItem, L"tri");
+                if (tri == 1) on = true;
+                else if (tri == 2) { on = false; ind = true; }
+            }
             bool down = (ds->itemState & ODS_SELECTED) != 0;
 
-            COLORREF cfb = off ? (on ? RGB(150, 168, 200) : RGB(243, 244, 247))
-                              : (on ? RGB(58, 110, 200) : (down ? RGB(238, 241, 246) : RGB(255, 255, 255)));
-            COLORREF cbd = off ? (on ? RGB(150, 168, 200) : RGB(226, 229, 234))
-                              : (on ? RGB(58, 110, 200) : RGB(206, 211, 220));
+            COLORREF cfb = off ? ((on || ind) ? RGB(150, 168, 200) : RGB(243, 244, 247))
+                              : ((on || ind) ? RGB(58, 110, 200) : (down ? RGB(238, 241, 246) : RGB(255, 255, 255)));
+            COLORREF cbd = off ? ((on || ind) ? RGB(150, 168, 200) : RGB(226, 229, 234))
+                              : ((on || ind) ? RGB(58, 110, 200) : RGB(206, 211, 220));
             RECT cbr = { bx, by, bx + box, by + box };
             DrawSquircleDC(dc, cbr, 5.5, 4.0,
                            (gCurPage == 2) ? RGB(255,255,255) : RGB(247,248,250), cfb, cbd, 1.0);
@@ -8976,6 +9417,15 @@ LRESULT CALLBACK SetProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 LineTo(dc, x2, y2);
                 SelectObject(dc, op2);
                 DeleteObject(wp);
+            }
+            else if (ind)
+            {
+                // 减号：横着一道白杠
+                HBRUSH wb = CreateSolidBrush(RGB(255, 255, 255));
+                RECT bar = { bx + box * 22 / 100, by + box * 44 / 100,
+                             bx + box * 78 / 100, by + box * 56 / 100 };
+                FillRect(dc, &bar, wb);
+                DeleteObject(wb);
             }
 
             wchar_t txt[128] = { 0 };
@@ -10178,7 +10628,6 @@ static void ImportCourseFromXlsx(const wchar_t* path)
 // 测试中心（2026-11-23）—— 用户能看到的每一种形态，这里都能单独点出来看
 // 独立窗口：左侧 6 类导航，右侧按钮网格。点一下 = 定格展示（不自动轮播，方便逐个检查）。
 // ============================================================================
-void ShowPrivacyIsland(int kind);   // 实现在后面，这里先声明
 void TriggerAlarmManual(AlarmType type);
 void HolidayEggKey(wchar_t* key, size_t sz);
 
@@ -10200,7 +10649,7 @@ static const TcItem TC_ITEMS[TC_CAT_COUNT][16] = {
         {L"迷你岛（时间）", 0}, {L"收起迷你岛", 1}, {L"小岛（倒计时）", 2},
         {L"下课了（大岛）", 3}, {L"上课了（大岛）", 4}, {L"课表岛", 5},
         {L"播放器岛", 6}, {L"关闭播放器", 7}, {L"提醒音（只响）", 8},
-        {L"一次性倒计时", 9}, {L"清除所有岛", 10}, {NULL, -1}
+        {L"一次性倒计时", 9}, {L"清除所有岛", 10}, {L"超级岛（HH:MM:SS）", 78}, {NULL, -1}
     },
     // 1 多岛组合
     {
@@ -10228,11 +10677,12 @@ static const TcItem TC_ITEMS[TC_CAT_COUNT][16] = {
     // 5 其它状态
     {
         {L"下次提醒时间", 70}, {L"消息：开机自启开", 71}, {L"消息：开机自启关", 72},
-        {L"隐私：麦克风", 73}, {L"隐私：摄像头", 74}, {L"隐私：两个都占", 75},
-        {L"运行状态信息", 76}, {L"全套自动测试", 77}, {NULL, -1}
+        {L"运行状态信息", 76}, {L"全套自动测试", 77},
+        {L"翻页：电表式", 90}, {L"翻页：同步滚动", 91}, {L"翻页：3D 折叠", 92},
+        {L"翻页：瞬切", 93}, {NULL, -1}
     },
 };
-static const int TC_ITEM_COUNT[TC_CAT_COUNT] = { 11, 9, 9, 9, 5, 8 };
+static const int TC_ITEM_COUNT[TC_CAT_COUNT] = { 12, 9, 9, 9, 5, 9 };
 static void TcApplyCat(int cat)
 {
     g_tcCat = cat;
@@ -10269,6 +10719,21 @@ static void TcApplyCat(int cat)
     }
 }
 
+// 2026-12-10：测试中心里"切超级岛"这套被 78 项和翻页测试 90~94 共用
+static void TcSuperIslandNow()
+{
+    EnterNotchInPlace();        // 先落到迷你岛位置，再切超级形态
+    sp = true; spMix = 1.0f; spMixT = 1.0f;
+    islandW = SUPER_WIDTH; islandH = SUPER_HEIGHT; islandY = SUPER_Y;
+    islandX = (B - islandW) / 2;
+    nt = true;
+    spCd = false; spCdEnd = 0; g_superW = SUPER_WIDTH;
+    g_cdFly = false; g_cdBlend = 1.0f;
+    ComputeCanvasSize();
+    UpdateIslandDisplay(hMain, 1.0f, 255);
+    SetTimer(hMain, 42, 100, NULL);   // 秒变了重绘
+}
+
 // 一个测试项：显示名 + 命令号（命令号即 ID_TC_BASE 偏移）
 
 // 让某个岛形态"定格展示"前，先把会打架的状态清干净
@@ -10279,7 +10744,6 @@ static void TcClear()
     SideHide(-1);
     SideAnim_Release();
     g_cdManual = false;
-    privKind = 0;
     g_tauForce = -999.0;              // 时段测试自己会设；其它测试恢复真实时间
 }
 
@@ -10390,10 +10854,24 @@ static void TcRun(int cmd)
     case 70: ShowNextAlarmTime(); break;
     case 71: ShowMessageIsland(L"开机自启动已开启"); break;
     case 72: ShowMessageIsland(L"开机自启动已关闭"); break;
-    case 73: ShowPrivacyIsland(1); break;
-    case 74: ShowPrivacyIsland(2); break;
-    case 75: ShowPrivacyIsland(3); break;
     case 76: SendMessageW(hMain, WM_COMMAND, ID_TRAY_STATUS, 0); break;
+    case 78:                       // 2026-12-08 加：超级岛（560×28，HH:MM:SS）
+        TcSuperIslandNow();
+        break;
+    // 2026-12-10：翻页方式 5 项 —— 设成对应模式后直接弹超级岛（秒位每秒翻，差别一眼就看出来）
+    case 90: case 91: case 92: case 93:
+    {
+        g_flipMode = cmd - 90;
+        HKEY kk;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, REGKEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &kk, NULL) == ERROR_SUCCESS)
+        {
+            DWORD v = (DWORD)g_flipMode;
+            RegSetValueExW(kk, L"FlipMode", 0, REG_DWORD, (BYTE*)&v, sizeof(v));
+            RegCloseKey(kk);
+        }
+        TcSuperIslandNow();
+        break;
+    }
     case 77: SelfTestStart(0); break;
     }
     // 设置型测试（天气/时段/底板）：清掉上一轮残留的岛，重新弹一个干净的，保证效果看得清
@@ -10458,7 +10936,9 @@ void ShowSettingsWindow(HWND owner)
     // 关键：不加 WS_EX_TOOLWINDOW、也不给 owner → 它会像正常程序一样出现在任务栏
     for (int i2 = 0; i2 < SET_PAGES; i2++) gPageCtl[i2].clear();
     gCurPage = 0;
-    stw = CreateWindowExW(0, L"MobileSetWnd", L"mobile 设置", st,
+    // 2026-12-08：WS_EX_COMPOSITED —— 整窗双缓冲。以前点一下自定义页，几十个控件先被擦成白的
+    // 再逐个画回来，眼睛能看到"正在加载"的那零点几秒；交给系统合成就没有中间白帧了。
+    stw = CreateWindowExW(WS_EX_COMPOSITED, L"MobileSetWnd", L"mobile 设置", st,
                           x, y, w, h, NULL, NULL, GetModuleHandleW(NULL), NULL);
     if (!stw) return;
 
@@ -10508,11 +10988,18 @@ void ShowSettingsWindow(HWND owner)
     SetCtl(L"STATIC", L"（从选中的位置开始放，跟上面的铃音设置无关）", SS_LEFT, CX + 54, 160, 500, 20, -1);
 
     // 三列：到点弹岛 / 上课铃 / 下课铃（都按节次独立）
-    SetCtl(L"STATIC", L"到点弹岛", SS_LEFT, CX + 30, 202, 90, 20, -1);
-    SetCtl(L"STATIC", L"上课铃",   SS_LEFT, CX + 146, 202, 60, 20, -1);
-    SetCtl(L"STATIC", L"下课铃",   SS_LEFT, CX + 392, 202, 60, 20, -1);
-    SetCtl(L"STATIC", L"弹窗",     SS_LEFT, CX + 636, 202, 40, 20, -1);
-    SetCtl(L"STATIC", L"课表",     SS_LEFT, CX + 672, 202, 40, 20, -1);
+    // 2026-12-08：列头原来用系统 12px 字，"课"的言字旁只剩 1px，被抗锯齿吃掉 → 看着像"果表"。
+    // 列头单独提到 15px 雅黑。
+    {
+        const wchar_t* kHdr[5] = { L"到点弹岛", L"上课铃", L"下课铃", L"弹窗", L"课表" };
+        const int      kX[5]   = { 30, 146, 392, 636, 672 };
+        const int      kW[5]   = { 90, 60, 60, 40, 40 };
+        for (int k = 0; k < 5; k++)
+        {
+            HWND hh2 = SetCtl(L"STATIC", kHdr[k], SS_LEFT, CX + kX[k], 200, kW[k], 24, -1);
+            if (hh2) SendMessageW(hh2, WM_SETFONT, (WPARAM)GetCjkFont(15, false), TRUE);
+        }
+    }
     // 2026-11-28：上课/下课 弹窗总开关（跟"播放提示音"同一行右侧）
     sPopUpAll = SetCheck(L"上课弹窗总开关", CX + 430, 54, 170, 26, ID_POPUP_UP);
     sPopDnAll = SetCheck(L"下课弹窗总开关", CX + 608, 54, 170, 26, ID_POPUP_DN);
@@ -10721,6 +11208,13 @@ void ShowSettingsWindow(HWND owner)
     SetCtl(L"STATIC", L"秒针动画", SS_LEFT, CX, 276, 70, 20, -1);
     sSecRoll  = SetRadio(L"滚动", CX + 78, 272, 100, 24, ID_SEC_ROLL, true);
     sSecJumpR = SetRadio(L"跳秒", CX + 190, 272, 100, 24, ID_SEC_JUMP);
+
+    // 2026-12-10：翻页方式（五选一）。数字变了怎么翻，各家做法不一样，让用户自己挑。
+    SetCtl(L"STATIC", L"翻页方式", SS_LEFT, CX, 310, 70, 20, -1);
+    sFlipR[0] = SetRadio(L"电表式（错开）", CX + 78,  306, 160, 24, ID_FLIP_0, true);
+    sFlipR[1] = SetRadio(L"同步滚动",       CX + 250, 306, 120, 24, ID_FLIP_1);
+    sFlipR[2] = SetRadio(L"3D 折叠",        CX + 78,  340, 120, 24, ID_FLIP_2);
+    sFlipR[3] = SetRadio(L"瞬切",           CX + 250, 340, 120, 24, ID_FLIP_3);
     if (sAnimSpd)
     {
         SendMessageW(sAnimSpd, TBM_SETRANGE, TRUE, MAKELPARAM(50, 200));
@@ -10758,6 +11252,28 @@ void ShowSettingsWindow(HWND owner)
         SetPropW(sTcCat[c], L"tcsub", (HANDLE)1);      // 用自定义页那种胶囊自绘
     }
     // 测试按钮由 TcApplyCat() 按当前分类动态建（全部建好再显隐会叠一起，见该函数注释）
+
+    // ---------- 关于（2026-12-08 用户要求：大标题 + 版本信息 + GitHub 网址）----------
+    {
+        HWND hAbout = SetCtl(L"STATIC", L"关于", SS_LEFT, CX, 452, 220, 38, -1);
+        if (hAbout) SendMessageW(hAbout, WM_SETFONT, (WPARAM)GetCachedFont(26, true), TRUE);
+
+        // 版本直接读自己的 VERSIONINFO —— 以后加版本号不用再回来改这一行
+        wchar_t self[MAX_PATH] = {0};
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        DWORD64 v = ExeFileVersion(self);
+        wchar_t info[512];
+        swprintf_s(info,
+            L"版本 %d.%d.%d.%d　·　动画模块 sideanim.dll（必须和主程序放同一目录）\r\n"
+            L"配置 HKEY_CURRENT_USER\\Software\\IslandAlarm　·　安装目录 %%LOCALAPPDATA%%\\IslandAlarm",
+            (int)((v >> 48) & 0xFFFF), (int)((v >> 32) & 0xFFFF),
+            (int)((v >> 16) & 0xFFFF), (int)(v & 0xFFFF));
+        SetCtl(L"STATIC", info, SS_LEFT, CX, 496, 736, 46, -1);
+
+        HWND hUrl = SetCtl(L"STATIC", L"GitHub：https://github.com/subushijiben/mobile",
+                           SS_LEFT | SS_NOTIFY, CX, 552, 736, 26, ID_ABOUT_URL);
+        if (hUrl) SendMessageW(hUrl, WM_SETFONT, (WPARAM)GetCachedFont(15, false), TRUE);
+    }
 
     // 滑块的量程（注意：这几行是**循环外**的独立语句，缩进别写成循环体里）
     for (int i = 0; i < 3; i++)
@@ -10801,13 +11317,19 @@ void ShowTrayMenu(HWND hWnd)
     // 2026-11-29：考试模式下退出也要密码（原来这里两下就把程序关了，比密码闸门还快）
     AppendMenu(hMenu, MF_STRING, ID_TRAY_EXIT, g_examOn ? L"退出（需密码）" : L"退出");
     SetForegroundWindow(hWnd);
+    // 2026-12-08：只有"从托盘菜单里点的"才需要点完重开菜单（ID_TIMER_RESHOW_MENU）。
+    // 设置页也会把 ID_PERIOD_BASE 段的命令转发给主窗口，以前没有这道判断 ——
+    // 于是在设置里点一下时间段勾选，20ms 后托盘菜单（设置/退出）就自己蹦出来了。
+    g_trayMenuShowing = true;
     TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, ii.x, ii.y, 0, hWnd, NULL);
+    g_trayMenuShowing = false;
     DestroyMenu(hMenu);
 }
 
 void ShowMessageIsland(const wchar_t* text, int extraW, const wchar_t* small, bool sched)
 {
     if (g_examOn) return;           // 考试模式：消息岛一律不许弹
+    ExitSuperForm();                // 从超级岛弹消息岛：先把蓝渐变清掉，别带到大岛上
     SideMergeCancel();
     // 2026-11-29：占用主位的副岛先收掉（不然它会被画在新岛上面，像个多出来的钟）
     if (SideAnim_Occupying())
@@ -10834,12 +11356,11 @@ void ShowMessageIsland(const wchar_t* text, int extraW, const wchar_t* small, bo
     if (small) wcscpy_s(infoCustom, small); else infoCustom[0] = 0;
     vv = 0.0f; hintVisible = false; ww = 0;
     skyAlarm = false;                      // 消息类一律不套天空（我只允许上课/下课/倒计时三处）
-    if (extraW <= 0) privKind = 0;         // 普通消息：把左边的图标位让出来
     // ⚠️ 大岛永远是"普通圆角"。sf 是迷你岛的吸顶形状因子（1=上两角收成直角），
     // 迷你岛状态退出后会留着 1 —— 不清掉的话，紧接着弹出来的大岛**上两角是直角**，
     // 看着就是"上半截和迷你岛一样，没有圆角"。
     sf = 0.0f; sf0 = 0.0f; sf1 = 0.0f;
-    // extraW：左边要放图标时多留出来的宽度（隐私提示用），普通消息传 0
+    // extraW：左边要多留出来的宽度（预留参数，普通消息传 0）
     FitBigWidth(NULL, gg, NULL, extraW);
     L = true;
     // 大岛已经挂在屏幕上了（典型场景：连着点「开机自启动」）→ 只把字换掉，
@@ -10949,88 +11470,12 @@ void ShowScheduleIsland()
     }
 }
 
-// ===== 麦克风 / 摄像头被占用 → 弹岛提示（2026-10-13 加）=====
-// 数据源是 Windows 自己那份"隐私设备使用记录"（就是系统托盘里"摄像头正在使用"
-// 那个小图标的同一份数据）：
-//   HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore
-//        \<microphone|webcam>\<NonPackaged|Packaged>\<应用>
-//            LastUsedTimeStart / LastUsedTimeStop   （FILETIME）
-// 判据：start != 0 且 stop == 0 → 正在占用。
-// ⚠️ 这个键是系统管的，**只读，绝不往里写**。
-static ULONGLONG ReadTimeVal(HKEY k, const wchar_t* name)
-{
-    BYTE buf[16] = {0};
-    DWORD sz = sizeof(buf), type = 0;
-    if (RegQueryValueExW(k, name, NULL, &type, buf, &sz) != ERROR_SUCCESS) return 0;
-    if (type == REG_BINARY && sz >= 8) { ULONGLONG v = 0; memcpy(&v, buf, 8); return v; }
-    if (type == REG_DWORD  && sz >= 4) { DWORD v = 0;    memcpy(&v, buf, 4); return v; }
-    return 0;
-}
+// 2026-12-08：麦克风/摄像头占用提示**整套删除**（用户确认早就不要了）。
+// 原来靠 Windows 的 CapabilityAccessManager 记录判断，希沃那类 Win32 程序根本不写那个键，
+// 只会误报，2026-10-22 就已经把定时器关了，函数和图标一直躺在源码里吃灰 —— 现在清掉。
 
-bool PrivacyDeviceInUse(const wchar_t* dev)
-{
-    const wchar_t* CATS[2] = { L"NonPackaged", L"Packaged" };
-    FILETIME ftNow; GetSystemTimeAsFileTime(&ftNow);
-    ULONGLONG now = 0; memcpy(&now, &ftNow, 8);
-    const ULONGLONG FRESH = 12ULL * 3600ULL * 10000000ULL;      // 只认 12 小时内的起点
-    for (int c = 0; c < 2; c++)
-    {
-        wchar_t path[512];
-        swprintf_s(path, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager"
-                         L"\\ConsentStore\\%ls\\%ls", dev, CATS[c]);
-        HKEY hk;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &hk) != ERROR_SUCCESS) continue;
-        DWORD sub = 0;
-        RegQueryInfoKeyW(hk, NULL, NULL, NULL, &sub, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-        bool hit = false;
-        for (DWORD i = 0; i < sub && !hit; i++)
-        {
-            wchar_t name[512]; DWORD cch = 512;
-            if (RegEnumKeyExW(hk, i, name, &cch, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) continue;
-            HKEY sk;
-            if (RegOpenKeyExW(hk, name, 0, KEY_READ, &sk) != ERROR_SUCCESS) continue;
-            ULONGLONG st = ReadTimeVal(sk, L"LastUsedTimeStart");
-            ULONGLONG sp = ReadTimeVal(sk, L"LastUsedTimeStop");
-            RegCloseKey(sk);
-            // start 非 0 且 stop 是 0 → 正在用。
-            // 再加一条"起点得够近"：程序崩掉会把 stop 永远留在 0，
-            // 这种历史残留不该开机就报警。
-            if (st != 0 && sp == 0 && st <= now && now - st <= FRESH) hit = true;
-        }
-        RegCloseKey(hk);
-        if (hit) return true;
-    }
-    return false;
-}
 
-// 弹出这条提示。privKind 必须先设好 —— ShowMessageIsland 按它决定左边要多留多宽。
-void ShowPrivacyIsland(int kind)
-{
-    privKind = kind;
-    const wchar_t* txt = (kind == 3) ? L"麦克风、摄像头被使用中"
-                       : (kind == 2) ? L"摄像头被使用中"
-                                     : L"麦克风被使用中";
-    int extra = PRIV_PAD_L + PRIV_ICON_W + PRIV_GAP;
-    if (kind == 3) extra += PRIV_ICON_W + 10;         // 两个图标并排，再多留一个
-    ShowMessageIsland(txt, extra);
-}
-
-// 每秒看一眼：谁"从不使用变成正在使用"就弹一次；岛正忙就先挂起来，等空出来再弹。
-void PrivacyTick()
-{
-    static int  lastMic = 0, lastCam = 0;
-    static bool inited = false;
-    int mic = PrivacyDeviceInUse(L"microphone") ? 1 : 0;
-    int cam = PrivacyDeviceInUse(L"webcam")     ? 1 : 0;
-    if (!inited) { inited = true; lastMic = mic; lastCam = cam; return; }   // 开机第一次只记状态
-    int want = (mic && cam) ? 3 : (mic ? 1 : (cam ? 2 : 0));
-    bool changed = (mic != lastMic) || (cam != lastCam);
-    lastMic = mic; lastCam = cam;
-    if (!want) return;                              // 都松开了：岛上那条自己会收回，不用管
-    if (!changed && want == privKind) return;       // 没变化也没换设备 → 别重复弹
-    if (islandMode == MODE_IDLE || islandMode == MODE_BIG_HOLD || islandMode == MODE_NOTCH_IN || islandMode == MODE_NOTCH_HOLD) { privWait = false; ShowPrivacyIsland(want); }
-    else { privWait = true; privWant = want; }      // 大岛/变身正忙 → 挂起来
-}
+// （ShowPrivacyIsland / PrivacyTick 2026-12-08 一并删除，见上面的说明）
 
 // ===== 节日彩蛋弹窗：只挂在"今天最后一节课下课"（放学）那一刻 =====
 // 我明确要求：不要一开机就弹，也不要"明天就是…"，就在最后一节课下课后弹一次「中秋快乐」。
@@ -11117,6 +11562,9 @@ void ShowNotch()
     { FILE* f = fopen("D:/aab/b3.log", "a"); if (f) { fprintf(f, "ShowNotch in mode=%d\n", islandMode); fclose(f); } }
 #endif
     if (!ns) return;
+    // 2026-12-08：超级岛里并着倒计时、倒计时还在跑 → 什么都不用动（超级岛自己就有实时时间）
+    if (sp && spCd && spCdEnd > NowMs()) return;
+    if (sp && spCd) { spCd = false; spCdEnd = 0; g_superW = SUPER_WIDTH; g_cdFly = false; }
     // 2026-11-29：停靠中下滑会弹出真刘海，正好叠在停靠的副岛上（两个钟）→ 先解开停靠
     if (SideAnim_Occupying()) { SideHide(SideAnim_OccupiedKind()); g_docked = false; }
     if (islandMode == MODE_NOTCH_IN || islandMode == MODE_NOTCH_HOLD)
@@ -11136,7 +11584,7 @@ void ShowNotch()
         pp = false;                                // 迷你岛只显示时间，绝不去显示倒计时
         hh = false;                                // 同上：常驻岛不是消息，别把时间吞了
         nt = false; ae = islandW; an = islandH; ao = islandY;
-        gw = sp ? SUPER_WIDTH : NOTCH_WIDTH;
+        gw = sp ? g_superW : NOTCH_WIDTH;
         gh = sp ? SUPER_HEIGHT : NOTCH_HEIGHT;
         gy = sp ? SUPER_Y : NOTCH_Y;
         gJ = 12;
@@ -11151,7 +11599,7 @@ void ShowNotch()
     hh = false;                                // 同上：常驻岛不是消息，别把时间吞了
     if (SideMergeToNotch(600)) return;   // 空屏但还挂着实时时间副岛 → 让它滑进迷你岛位
     nt = true; nv = 255; na = NowMs();
-    islandW = sp ? SUPER_WIDTH : NOTCH_WIDTH;
+    islandW = sp ? g_superW : NOTCH_WIDTH;
     islandH = sp ? SUPER_HEIGHT : NOTCH_HEIGHT;
     islandY = sp ? SUPER_Y : NOTCH_Y;
     islandX = (B - islandW) / 2;
@@ -11173,21 +11621,86 @@ void ToggleSuperForm()
 {
     if (g_examOn) return;
     if (ply || (islandMode == MODE_BIG_HOLD && bigH == PLAYER_H)) return;
-    if (!(islandMode == MODE_NOTCH_IN || islandMode == MODE_NOTCH_HOLD)) return;
+    // 2026-12-08：倒计时小岛也能切。切过去时把正在跑的倒计时一并带进超级岛；
+    //              再双击回去时，倒计时还在跑就退回倒计时小岛（不是退回纯时间迷你岛）。
+    bool fromCd = (islandMode == MODE_MINI_HOLD) && pp && (rr > NowMs());
+    bool backCd = sp && spCd && spCdEnd > NowMs();
+    if (!(islandMode == MODE_NOTCH_IN || islandMode == MODE_NOTCH_HOLD || islandMode == MODE_MINI_HOLD)
+        && !fromCd && !backCd) return;
 
     ae = islandW; an = islandH; ao = islandY;
     spMix0 = spMix;
-    sp = !sp;
-    spMixT = sp ? 1.0f : 0.0f;
-    if (sp) { gw = SUPER_WIDTH;  gh = SUPER_HEIGHT; gy = SUPER_Y; }
-    else    { gw = NOTCH_WIDTH;  gh = NOTCH_HEIGHT; gy = NOTCH_Y; }
-    gJ = MODE_NOTCH_HOLD;
-    oo = 0; vv0 = 1.0f; vt = 1.0f; sf0 = 0.0f; sf1 = 0.0f;
-    islandMode = sp ? MODE_TO_BIG : MODE_TO_MINI;
+    if (!sp)
+    {
+        // ---------- 迷你岛/倒计时小岛 → 超级岛 ----------
+        sp = true;
+        spMixT = 1.0f;
+        spCd = fromCd;
+        spCdEnd = spCd ? rr : 0;
+        // 宽度按内容算：时间（HH:MM:SS）够 560；再挂一段倒计时就加一格。
+        // 高度永远锁 28 —— 用户明确要求"高度锁定"。
+        g_superW = SUPER_WIDTH + (spCd ? SUPER_CD_SLOT : 0);
+        gw = g_superW; gh = SUPER_HEIGHT; gy = SUPER_Y;
+        gJ = MODE_NOTCH_HOLD;
+        oo = 0; vv0 = 1.0f; vt = 1.0f; sf0 = 0.0f; sf1 = 0.0f;
+        islandMode = MODE_TO_BIG;
+        nt = true;                                  // 融合版布局：左边时间、右边倒计时
+        g_cdFly   = spCd;                           // 倒计时文字从岛正中"飘"到右格
+        g_cdBlend = spCd ? 0.0f : 1.0f;
+        // 超级岛自己就带实时时间 → 旁边那个"时间副岛"是重复的，收掉（倒计时小岛原来才有它）
+        if (spCd) SideHide(SIDE_TIME);
+        SetTimer(hMain, 42, 100, NULL);
+    }
+    else
+    {
+        // ---------- 超级岛 → 迷你岛 / 倒计时小岛 ----------
+        sp = false;
+        spMixT = 0.0f;
+        oo = 0; vv0 = 1.0f; vt = 1.0f; sf0 = sf; sf1 = 0.0f;
+        if (backCd)
+        {
+            // 倒计时还在跑 → 退回倒计时小岛，倒计时文字飘回正中
+            // spCd / spCdEnd 先留着（画倒计时还要用），变身结束再清
+            g_superW = SUPER_WIDTH;
+            gw = MINI_WIDTH; gh = MINI_HEIGHT; gy = ISLAND_FINAL_Y; gJ = MODE_MINI_HOLD;
+            islandMode = MODE_TO_MINI;
+            nt = true;                              // 变身途中仍用融合版：时间淡出、倒计时飘回
+            g_cdFly = true; g_cdBlend = 1.0f;
+        }
+        else
+        {
+            spCd = false; spCdEnd = 0;
+            g_superW = SUPER_WIDTH;
+            gw = NOTCH_WIDTH; gh = NOTCH_HEIGHT; gy = NOTCH_Y; gJ = MODE_NOTCH_HOLD;
+            islandMode = MODE_TO_MINI;
+            nt = false;                             // 迷你岛只显示时间
+            g_cdFly = false; g_cdBlend = 1.0f;
+        }
+        KillTimer(hMain, 42);
+    }
     na = NowMs(); nv = 255;
-    if (sp) SetTimer(hMain, 42, 100, NULL); else KillTimer(hMain, 42);
     PrepareBackdropBeforeShow();
     R = NowMs();
+}
+// 2026-12-08：离开超级岛（弹大岛/小岛/播放器/倒计时）时把 sp 清掉。
+// 原来 sp 只有双击切换才会复位 —— 从超级岛直接弹大岛，spMix 还停在 1，
+// 大岛会套上超级岛那条蓝色水平渐变，看着像"没变身干净"。
+// 2026-12-10：连淡出也不要了，直接把 spMix 清零 —— 见下面的详细注释。
+static void ExitSuperForm()
+{
+    if (!sp && spMix <= 0.001f && spMix0 <= 0.001f && spMixT <= 0.001f) return;
+    sp = false;
+    spCd = false; spCdEnd = 0; g_superW = SUPER_WIDTH;      // 并进来的倒计时一并清掉
+    g_cdFly = false; g_cdBlend = 1.0f;
+    // 2026-12-10 修"不管从什么岛变成什么岛都闪一下超级岛背景"：
+    // 原来这里在"迷你岛常驻"这一档只把 spMixT 设成 0、spMix 留着 1，
+    // 指望它跟着下一次变身淡出。结果：
+    //   ① 下一次变身的**第一帧**整块还是那条蓝色渐变，然后才淡回天空/纯色；
+    //   ② spMix0 也被留成 1，而普通变身从来不重置它 → 之后**每一次**变身都从 1 开始插值，闪个没完。
+    // 超级岛既然已经退出，蓝色就该立刻结束，不再参与后面任何过渡。
+    // （双击退回迷你岛那条路不走这里，它在 ToggleSuperForm 里自己带淡出，那个淡出是对的。）
+    spMix = 0.0f; spMix0 = 0.0f; spMixT = 0.0f;
+    if (hMain) KillTimer(hMain, 42);
 }
 // 迷你岛常驻期间的心跳：到秒就重绘（分钟跳变），静止够久就把整块降成半透明
 // 外部音乐检测：有歌就开始显示播放器岛，停了就收回。
@@ -11415,6 +11928,7 @@ void TriggerAlarmManual(AlarmType type)
 void TriggerAlarm(AlarmType type)
 {
     if (g_examOn) return;           // 考试模式：铃声照响（在调用方），但岛不弹
+    ExitSuperForm();                // 从超级岛弹上课/下课：先清蓝渐变
     SideMergeCancel();
     // 2026-11-29：停靠中的副岛（占着主位）遇到闹钟 → 先把副岛收了。
     // 否则大岛弹出来时，占用的副岛会被画在大岛左上角，收回时迷你岛又叠在同一个位置 —— 两个钟。
@@ -11559,6 +12073,8 @@ static void TryTapIsland(POINT up)
 {
     if (abs((int)up.x - (int)g_tapDownPt.x) > 12 || abs((int)up.y - (int)g_tapDownPt.y) > 12) return;
 
+    // 2026-12-08：倒计时小岛也要能双击切（切过去倒计时并进超级岛），
+    // 所以 MINI_HOLD 重新纳入"暂存 250ms 等双击"这条路；单击仍是超时后走 TapBody。
     bool simple = (islandMode == MODE_NOTCH_HOLD || islandMode == MODE_MINI_HOLD);
     if (simple && SideAnim_Occupying()) simple = false;
     if (simple && SideAnim_HitTest(up.x, up.y) >= 0) simple = false;
@@ -11925,7 +12441,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             {
                 SetPeriodEnabled(periodIdx, !PeriodEnabled(periodIdx));
                 SavePeriodEnabled();
-                SetTimer(hWnd, ID_TIMER_RESHOW_MENU, 20, NULL);
+                if (g_trayMenuShowing) SetTimer(hWnd, ID_TIMER_RESHOW_MENU, 20, NULL);
             }
         }
         break;
@@ -12036,12 +12552,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             int nowMin = st.wHour * 60 + st.wMinute;
 
             SelfTestTick();       // 自测推进（100ms 定时器为主，这里只是兜底）
-            // ⓪ 麦克风 / 摄像头被占用提示 —— 2026-10-22 我决定**关闭**。
-            // 原因：Windows 那份隐私记录只覆盖 UWP / 走系统相机栈的应用；
-            //      希沃这类 Win32 + DirectShow 程序根本不写那个键，所以永远检测不到，
-            //      反而在"别的软件正常用摄像头"时给出误导性的提示。与其误导，不如不要。
-            //      （函数和图标都留在这儿，将来要做 DirectShow 正向探测时能接回来。）
-            (void)0;
+            // ⓪ 麦克风/摄像头占用提示：2026-12-08 整套代码已删除（之前只是把定时器关掉，函数还在吃灰）
 
             // ① 《回家》固定 19:30 播（我 2026-10-13 从"放学那一下"挪过来的）。
             //    和下课铃完全解耦：放学照常打铃，音乐到点自己响。
@@ -12070,7 +12581,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     // 2026-11-29 修"停靠还是停不住"：停靠时 bb 会被 MINI_OUT 收尾清成 false，
                     // 光看 bb 挡不住这条兜底 → 加 g_docked，停靠期间不许把倒计时弹回来
                     if (!bb && !g_docked) { pp = true; rr = t0; bb = true; ShowMiniIsland(); }
-                    else if (pp && rr != t0) { rr = t0; ai = -1; }
+                    else if (pp && rr != t0) { rr = t0; ai = -1; if (sp && spCd) spCdEnd = t0; }
                 }
                 else if (g_docked)
                 {
@@ -12325,8 +12836,23 @@ static LONG WINAPI AppCrashFilter(EXCEPTION_POINTERS* ep)
 static HWND gTabWnd = NULL, gTTWnd = NULL;
 static int  gTabMode = 0;          // 0=选项卡 1=倒计时编辑器
 static int  gCdSec = 300;
-static int TabH() { return gTabMode ? 190 : 32; }
-static void TabResize(HWND h) { RECT r; GetClientRect(h, &r); int th = TabH(); SetWindowRgn(h, CreateRoundRectRgn(0, 0, r.right + 1, th + 1, 33, 33), TRUE); SetWindowPos(h, NULL, 0, 0, r.right, th, SWP_NOMOVE | SWP_NOZORDER); }
+static LONGLONG g_tabT0 = 0;        // 进场动画起点
+static bool     g_tabAnim = false;  // 正在弹
+static int      g_tabY = 0;         // 落位后的 y（屏幕坐标）
+static int TabH() { return gTabMode ? 200 : 40; }
+static void TabResize(HWND h)
+{
+    RECT r; GetClientRect(h, &r);
+    int th = TabH();
+    // 收起时是胶囊（半径 = 高/2），展开成编辑器时只做 24 的圆角 —— 否则 190 高会被算成椭圆，两侧内容全被裁掉
+    int rg = (gTabMode == 1) ? 48 : th;
+    SetWindowRgn(h, CreateRoundRectRgn(0, 0, r.right + 1, th + 1, rg, rg), TRUE);
+    SetWindowPos(h, NULL, 0, 0, r.right, th, SWP_NOMOVE | SWP_NOZORDER);
+    // 切到编辑器就别再弹了：直接落位、完全显形
+    if (g_tabAnim) { g_tabAnim = false; KillTimer(h, 45); }
+    SetWindowPos(h, HWND_TOPMOST, islandX, g_tabY, r.right, th, SWP_NOACTIVATE);
+    SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
+}
 static void TabBtnRect(int idx, int w, RECT* r)
 {
     int bw = (w - 24) / 4, bh = 28;
@@ -12335,6 +12861,176 @@ static void TabBtnRect(int idx, int w, RECT* r)
     r->top = 76 + row * 34;  r->bottom = r->top + bh;
 }
 static bool gTabOn = false;
+
+// ===== 2026-12-08：选项卡 = 图标+文字的双胶囊，底子铺主岛同一块天空，进场学 iOS 横幅 =====
+
+// 选项卡自己的画布：32bpp DIB，画完 BitBlt 上屏（窗口不透明，靠 Region 裁圆角）
+static HDC     g_tabDC = NULL;
+static HBITMAP g_tabBM = NULL;
+static BYTE*   g_tabBits = NULL;
+static int     g_tabBW = 0, g_tabBH = 0;
+
+static bool TabBuf(int w, int h)
+{
+    if (g_tabDC && g_tabBW == w && g_tabBH == h) return true;
+    if (g_tabDC)
+    {
+        // 先删 DC 再删位图：位图还选在 DC 里时 DeleteObject 会失败，切一次模式漏一张
+        DeleteDC(g_tabDC);
+        DeleteObject(g_tabBM);
+        g_tabDC = NULL; g_tabBM = NULL; g_tabBits = NULL; g_tabBW = g_tabBH = 0;
+    }
+    HDC sdc = GetDC(NULL);
+    g_tabDC = CreateCompatibleDC(sdc);
+    BITMAPINFO bi = {0};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = NULL;
+    g_tabBM = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    ReleaseDC(NULL, sdc);
+    if (!g_tabBM) { if (g_tabDC) { DeleteDC(g_tabDC); g_tabDC = NULL; } return false; }
+    g_tabBits = (BYTE*)bits; g_tabBW = w; g_tabBH = h;
+    SelectObject(g_tabDC, g_tabBM);
+    return true;
+}
+
+// 胶囊覆盖率（1px 抗锯齿）：给两个按钮画圆角底
+static inline float PillCov(int lx, int ly, int w, int h)
+{
+    double r = h / 2.0;
+    double dx = fabs(lx + 0.5 - w / 2.0) - (w / 2.0 - r);
+    double dy = fabs(ly + 0.5 - h / 2.0);
+    double d;
+    if (dx > 0) d = sqrt(dx * dx + dy * dy) - r;
+    else        d = dx - r + (dy > r ? dy - r : 0);
+    if (d <= -1.0) return 1.0f;
+    if (d >= 0.0)  return 0.0f;
+    return (float)(-d);
+}
+
+// 画选项卡条（mode 0）：天空 → 双胶囊 → 图标+文字，全部画进 g_tabDC
+static void TabPaintBar(int W, int H)
+{
+    if (!TabBuf(W, H)) return;
+    // 1) 底：和副岛同一套算法 —— SkyPixel 吃**绝对坐标**，太阳/月亮只按真实位置出现一次
+    if (sky.on)
+    {
+        for (int y = 0; y < H; y++)
+        {
+            BYTE* row = g_tabBits + (size_t)y * W * 4;
+            for (int x = 0; x < W; x++)
+            {
+                int R, G, B;
+                SkyPixel(sky, islandX + x - cnv, g_tabY + y, &R, &G, &B);
+                BYTE* q = row + (size_t)x * 4;
+                q[0] = (BYTE)B; q[1] = (BYTE)G; q[2] = (BYTE)R; q[3] = 255;
+            }
+        }
+    }
+    else
+    {
+        for (int y = 0; y < H; y++)
+        {
+            BYTE* row = g_tabBits + (size_t)y * W * 4;
+            for (int x = 0; x < W; x++)
+            { BYTE* q = row + (size_t)x * 4; q[0] = 30; q[1] = 27; q[2] = 26; q[3] = 255; }
+        }
+    }
+
+    // 2) 两枚深色玻璃胶囊（半透明压在天空上，比实心板耐看，也不挡天色）
+    int m2 = 10, gap = 10;
+    int cw = (W - 2 * m2 - gap) / 2;
+    if (cw < 20) cw = 20;
+    int chh = H - 8, cy = 4;
+    for (int i = 0; i < 2; i++)
+    {
+        int x0 = m2 + i * (cw + gap);
+        for (int y = 0; y < chh; y++)
+        {
+            int py = cy + y;
+            if (py < 0 || py >= H) continue;
+            BYTE* row = g_tabBits + (size_t)py * W * 4;
+            for (int x = 0; x < cw; x++)
+            {
+                int px = x0 + x;
+                if (px < 0 || px >= W) continue;
+                float c = PillCov(x, y, cw, chh);
+                if (c <= 0.0f) continue;
+                float a = 0.55f * c;
+                BYTE* q = row + (size_t)px * 4;
+                q[0] = (BYTE)(q[0] * (1 - a) + 15 * a);
+                q[1] = (BYTE)(q[1] * (1 - a) + 17 * a);
+                q[2] = (BYTE)(q[2] * (1 - a) + 21 * a);
+            }
+        }
+    }
+
+    // 3) 图标 + 文字（GDI 直接画进 DIB；窗口不透明，不需要 alpha）
+    HDC dc = g_tabDC;
+    SetBkMode(dc, TRANSPARENT);
+    HFONT f = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                          CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+    HGDIOBJ of = SelectObject(dc, f);
+    for (int i = 0; i < 2; i++)
+    {
+        int x0 = m2 + i * (cw + gap);
+        const wchar_t* lb = (i == 0) ? L"课表" : L"倒计时";
+        SIZE ts = {0, 0};
+        GetTextExtentPoint32W(dc, lb, (int)wcslen(lb), &ts);
+        int iw = 17, g2 = 7;
+        int tot = iw + g2 + ts.cx;
+        int tx = x0 + (cw - tot) / 2;
+        int cyc = cy + chh / 2;
+        // 图标：0=表格（圆角框 + 十字线），1=秒表（圆 + 指针 + 顶钮）
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(248, 222, 158));
+        HGDIOBJ op = SelectObject(dc, pen);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        if (i == 0)
+        {
+            RoundRect(dc, tx, cyc - 8, tx + iw, cyc + 7, 5, 5);
+            MoveToEx(dc, tx, cyc - 2, NULL); LineTo(dc, tx + iw, cyc - 2);
+            MoveToEx(dc, tx + 6, cyc - 8, NULL); LineTo(dc, tx + 6, cyc + 7);
+        }
+        else
+        {
+            Ellipse(dc, tx, cyc - 7, tx + iw, cyc + 8);
+            MoveToEx(dc, tx + 8, cyc + 1, NULL); LineTo(dc, tx + 8, cyc - 4);
+            MoveToEx(dc, tx + 8, cyc + 1, NULL); LineTo(dc, tx + 12, cyc + 1);
+        }
+        SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(pen);
+        SetTextColor(dc, RGB(247, 240, 224));
+        RECT tr = { tx + iw + g2, cyc - 10, tx + iw + g2 + ts.cx + 4, cyc + 10 };
+        DrawTextW(dc, lb, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(dc, of);
+    DeleteObject(f);
+}
+
+// 进场：iOS 横幅那种"落下来 + 淡入"，末尾带一点回弹
+static void TabAnimApply()
+{
+    if (!g_tabAnim || !gTabWnd) return;
+    LONGLONG el = NowMs() - g_tabT0;
+    float p = (float)el / 420.0f;
+    if (p < 0) p = 0;
+    if (p > 1) p = 1;
+    float u = p - 1.0f;
+    float e = 1.0f + 2.2f * u * u * u + 1.2f * u * u;      // easeOutBack（过冲约 6%）
+    int dy = (int)((1.0f - e) * 18.0f);
+    int a = (int)(255.0f * (p < 0.5f ? p * 2.0f : 1.0f));
+    SetWindowPos(gTabWnd, HWND_TOPMOST, islandX, g_tabY - dy, islandW, TabH(), SWP_NOACTIVATE);
+    SetLayeredWindowAttributes(gTabWnd, 0, (BYTE)a, LWA_ALPHA);
+    InvalidateRect(gTabWnd, NULL, TRUE);
+    if (p >= 1.0f)
+    {
+        g_tabAnim = false;
+        KillTimer(gTabWnd, 45);
+        SetWindowPos(gTabWnd, HWND_TOPMOST, islandX, g_tabY, islandW, TabH(), SWP_NOACTIVATE);
+        SetLayeredWindowAttributes(gTabWnd, 0, 255, LWA_ALPHA);
+    }
+}
+
 
 static void TTPaint(HWND h, HDC dc)
 {
@@ -12514,7 +13210,9 @@ static LRESULT CALLBACK TabWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
             }
             return 0;
         }
-        if (x < (r.right - r.left) / 2) ShowTimetableWnd();
+        int W0 = r.right - r.left;
+        int m3 = 10, gap3 = 10, cw3 = (W0 - 2 * m3 - gap3) / 2;
+        if (x < m3 + cw3 + gap3 / 2) ShowTimetableWnd();
         else
         {
             gTabMode = 1;
@@ -12527,8 +13225,34 @@ static LRESULT CALLBACK TabWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT r; GetClientRect(h, &r);
-        HBRUSH bg2 = CreateSolidBrush(RGB(24, 24, 28));
-        FillRect(dc, &r, bg2); DeleteObject(bg2);
+        // 2026-12-08：倒计时面板也铺主岛同一块天空（绝对坐标，跟副岛/选项卡一致），
+        // 再压到 38% 亮度 —— 不然亮天色上白字和按钮全糊了。
+        {
+            int W2 = r.right, H2 = TabH();
+            bool okSky = false;
+            if (sky.on && TabBuf(W2, H2))
+            {
+                for (int y = 0; y < H2; y++)
+                {
+                    BYTE* row = g_tabBits + (size_t)y * W2 * 4;
+                    for (int x = 0; x < W2; x++)
+                    {
+                        int R, G, B;
+                        SkyPixel(sky, islandX + x - cnv, g_tabY + y, &R, &G, &B);
+                        R = R * 38 / 100; G = G * 38 / 100; B = B * 38 / 100;
+                        BYTE* q = row + (size_t)x * 4;
+                        q[0] = (BYTE)B; q[1] = (BYTE)G; q[2] = (BYTE)R; q[3] = 255;
+                    }
+                }
+                BitBlt(dc, 0, 0, W2, H2, g_tabDC, 0, 0, SRCCOPY);
+                okSky = true;
+            }
+            if (!okSky)
+            {
+                HBRUSH bg2 = CreateSolidBrush(RGB(24, 24, 28));
+                FillRect(dc, &r, bg2); DeleteObject(bg2);
+            }
+        }
         SetBkMode(dc, TRANSPARENT);
         HFONT fNum = CreateFontW(-44, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei");
         HFONT fBtn = CreateFontW(-22, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei");
@@ -12580,21 +13304,13 @@ static LRESULT CALLBACK TabWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT r; GetClientRect(h, &r);
-        HBRUSH b = CreateSolidBrush(RGB(26, 26, 31));
-        FillRect(dc, &r, b); DeleteObject(b);
-        SetBkMode(dc, TRANSPARENT);
-        HFONT f = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
-        HGDIOBJ of = SelectObject(dc, f);
-        RECT l1 = { 0, 0, r.right / 2, r.bottom }, l2 = { r.right / 2, 0, r.right, r.bottom };
-        SetTextColor(dc, RGB(255, 210, 120));
-        DrawTextW(dc, L"课表", -1, &l1, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SetTextColor(dc, RGB(150, 150, 160));
-        DrawTextW(dc, L"倒计时", -1, &l2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(dc, of); DeleteObject(f);
+        int W = r.right, H = TabH();
+        TabPaintBar(W, H);
+        if (g_tabDC) BitBlt(dc, 0, 0, W, H, g_tabDC, 0, 0, SRCCOPY);
         EndPaint(h, &ps);
         return 0;
     }
+    if (m == WM_TIMER && w == 45) { TabAnimApply(); return 0; }
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -12606,13 +13322,19 @@ static void ShowSchedTabs()
         wc.lpfnWndProc = TabWndProc; wc.hInstance = GetModuleHandleW(NULL);
         wc.lpszClassName = L"MobileTabWnd"; wc.hCursor = LoadCursor(NULL, IDC_HAND);
         RegisterClassW(&wc);
-        gTabWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                                  L"MobileTabWnd", L"", WS_POPUP, 0, 0, 10, 32,
+        gTabWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                  L"MobileTabWnd", L"", WS_POPUP, 0, 0, 10, 40,
                                   NULL, NULL, wc.hInstance, NULL);
     }
     int th = TabH();
-    SetWindowRgn(gTabWnd, CreateRoundRectRgn(0, 0, bigW + 1, th + 1, 33, 33), TRUE);
-    SetWindowPos(gTabWnd, HWND_TOPMOST, islandX, islandY + islandH + 8, bigW, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowRgn(gTabWnd, CreateRoundRectRgn(0, 0, bigW + 1, th + 1, th, th), TRUE);
+    g_tabY = islandY + islandH + 8;
+    // 2026-12-08：从落位点上方 18px 落下来 + 淡入，末尾回弹 —— iOS 横幅那种非线性进场
+    g_tabT0 = NowMs();
+    g_tabAnim = true;
+    SetWindowPos(gTabWnd, HWND_TOPMOST, islandX, g_tabY - 18, bigW, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetLayeredWindowAttributes(gTabWnd, 0, 0, LWA_ALPHA);
+    SetTimer(gTabWnd, 45, 16, NULL);
     InvalidateRect(gTabWnd, NULL, TRUE);
 }
 
@@ -12621,16 +13343,18 @@ void UpdateSchedTabs()
     bool want = gTabsWant && (islandMode == MODE_BIG_HOLD || islandMode == MODE_BIG_IN) && bigH == ISLAND_HEIGHT;
     if (want)
     {
+        g_tabY = islandY + islandH + 8;
         if (islandMode == MODE_BIG_HOLD && gTabMode == 1) hideAtMs = NowMs() + DISPLAY_DURATION_MS;   // 只有倒计时编辑器开着才续命
         if (!gTabOn) { gTabOn = true; ShowSchedTabs(); }
-        else if (gTabWnd) SetWindowPos(gTabWnd, HWND_TOPMOST, islandX, islandY + islandH + 8, islandW, TabH(), SWP_NOACTIVATE);
+        else if (gTabWnd && !g_tabAnim) SetWindowPos(gTabWnd, HWND_TOPMOST, islandX, g_tabY, islandW, TabH(), SWP_NOACTIVATE);
     }
     else if (gTabOn)
     {
         gTabOn = false;
         gTabsWant = false;
         gTabMode = 0;
-        if (gTabWnd) ShowWindow(gTabWnd, SW_HIDE);
+        g_tabAnim = false;
+        if (gTabWnd) { KillTimer(gTabWnd, 45); ShowWindow(gTabWnd, SW_HIDE); }
     }
 }
 
@@ -12874,7 +13598,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             if (g_notchDrop < dropTgt) { g_notchDrop += dstep; if (g_notchDrop > dropTgt) g_notchDrop = dropTgt; }
             else if (g_notchDrop > dropTgt) { g_notchDrop -= dstep; if (g_notchDrop < dropTgt) g_notchDrop = dropTgt; }
 
-            islandW = sp ? SUPER_WIDTH : NOTCH_WIDTH;
+            islandW = sp ? g_superW : NOTCH_WIDTH;
             islandH = sp ? SUPER_HEIGHT : NOTCH_HEIGHT;
             islandY = sp ? SUPER_Y : (NOTCH_Y + (int)(g_notchDrop * 9.0 + 0.5));
             islandX = (B - islandW) / 2; sf = 0.0f;

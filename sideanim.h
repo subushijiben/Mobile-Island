@@ -55,6 +55,7 @@ SAAPI int   SideAnim_HitTest(int px, int py);
 
 // 取指定副岛的内容类型（主程序点击展开时用）
 SAAPI int   SideAnim_Kind(int slot);
+SAAPI int   SideAnim_Alive(int slot);     // 2026-12-05：1=还在场（未在收起）；Kind 在收起期间仍报原类型
 
 // 取消息文字（主程序点击展开时用）
 SAAPI void  SideAnim_GetMsg(int slot, wchar_t* out, int n);

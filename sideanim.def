@@ -10,6 +10,7 @@ EXPORTS
     SideAnim_Draw
     SideAnim_HitTest
     SideAnim_Kind
+    SideAnim_Alive
     SideAnim_GetMsg
     SideAnim_Occupy
     SideAnim_OccupyLin

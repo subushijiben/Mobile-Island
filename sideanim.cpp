@@ -575,6 +575,16 @@ SAAPI int SideAnim_Kind(int slot)
     return S[slot].kind;
 }
 
+// 2026-12-05：这一格是不是"还活着"（没在收起）。
+// Kind 在收起动画期间仍然返回原类型 —— 主程序拿它判"副岛还在不在"，
+// 结果补挂逻辑被一个正在淡出的残影挡回去，表现就是"副岛随机不弹"。
+SAAPI int SideAnim_Alive(int slot)
+{
+    if (slot < 0 || slot >= 2) return 0;
+    if (S[slot].kind == SA_NONE) return 0;
+    return (S[slot].dieMs > 0) ? 0 : 1;
+}
+
 SAAPI void SideAnim_GetMsg(int slot, wchar_t* out, int n)
 {
     if (slot < 0 || slot >= 2 || !out || n <= 0) { if (out) out[0] = 0; return; }
